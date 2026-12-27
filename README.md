@@ -73,8 +73,8 @@
 
 ### 方法 B：Android Studio でソースからビルドする
 ```bash
-git clone <このリポジトリのURL>
-cd <リポジトリディレクトリ>
+git clone https://github.com/ji-0024/VoiceText.git
+cd VoiceText
 ./gradlew :app:assembleDebug
 ```
 1. Android Studio でプロジェクトルートを開き、Gradle Sync を完了させます。
@@ -128,6 +128,21 @@ app/src/main/java/com/example/voicefloat/
 ./gradlew :app:assembleDebug
 ./gradlew :app:testDebugUnitTest
 ```
+
+---
+
+## コントリビューション（協力歓迎）
+
+バグ報告・改善提案・Pull Request を歓迎します。特に以下の領域は着手しやすく、ご協力を募集しています。
+
+1. **AmiVoice API / Deepgram の実機検証・フィードバック**
+   - `AmiVoiceAsrClient.kt`（WRP WebSocket）および `DeepgramAsrClient.kt`（Nova-3 日本語）は単体テスト済みですが、実機＋実 API キーでの長期動作確認やエッジケース検証（タイムアウト・再接続・部分結果の表示精度など）のレポート・修正 PR を募集しています。
+2. **UI / UX デザイン改善**
+   - 設定画面およびキーボード画面のレイアウト洗練、ダーク／ライトテーマの視認性向上、Material 3 / Jetpack Compose 化などのデザイン改善を歓迎します。
+3. **対応エンジンの追加・業界別プリセット拡充**
+   - 共通インターフェース [`StreamingAsrClient`](app/src/main/java/com/example/voicefloat/StreamingAsrClient.kt) を実装した新たな音声認識プロバイダーの追加や、[`LocalTextFormatter.kt`](app/src/main/java/com/example/voicefloat/format/LocalTextFormatter.kt) の業界別プリセット（法務・教育・建築など）の拡充も大歓迎です。
+
+> Issue や PR は日本語・英語どちらでもお気軽にどうぞ！
 
 ---
 
