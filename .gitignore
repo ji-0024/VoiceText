@@ -1,0 +1,52 @@
+# Built application files
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Gradle / Build / Kotlin cache
+.gradle/
+build/
+app/build/
+.kotlin/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Local configuration & secrets
+local.properties
+keystore.properties
+google-services.json
+.env
+.env.*
+
+# Signing keys & certificates
+*.jks
+*.keystore
+*.p12
+*.pem
+
+# Large local ML / ONNX model files (>100MB GitHub limit protection)
+*.onnx
+*.onnx.data
+*.bin
+*.pt
+*.pth
+*.tflite
+*.model
+
+# IDE files
+*.iml
+.idea/
+
+# Personal notes, logs & scratch files
+AI指示書.txt
+*.log
+*.tmp
+*.bak
+*.hprof
+scratch/
+
+# OS metadata
+.DS_Store
+Thumbs.db
