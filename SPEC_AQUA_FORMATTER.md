@@ -1,4 +1,4 @@
-# Aqua Voice風 整文パイプライン 実装仕様書（SPEC_AQUA_FORMATTER.md）
+# VoiceText（ボイステキスト）整文パイプライン 実装仕様書（SPEC_AQUA_FORMATTER.md）
 
 ## 1. 目的・設計方針
 既存の Android 音声入力キーボード（IME）アプリに、**「口語の雑多な発話を、そのまま送信・保存できる自然な日本語の完成文へ整える」3層パイプライン** を組み込む。

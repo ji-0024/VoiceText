@@ -1,4 +1,4 @@
-# AIボイスキーボード（VoiceFloat）
+# AIボイスキーボード（VoiceText / ボイステキスト）
 
 **オフライン（Haas-ja-v1.5 ONNX）＋オンライン低遅延ストリーミング対応の日本語特化 Android 音声入力キーボード（IME）** です。  
 月額サブスクリプション不要で、オフライン推論（無料）または自分の API キーを使う **BYOK（Bring Your Own Key）** 構成で動作します。
