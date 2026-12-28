@@ -90,5 +90,68 @@ class VoiceTextFormatterTest {
             "おはようございます。\n\n本日は晴天です。",
             VoiceTextFormatter.formatReadability("おはようございます。 本日は晴天です。", LineBreakMode.BLANK_LINE)
         )
+        // Question & exclamation marks also break cleanly when followed by another sentence
+        assertEquals(
+            "明日は大丈夫ですか？\n\n確認お願いします。",
+            VoiceTextFormatter.formatReadability("明日は大丈夫ですか？確認お願いします。", LineBreakMode.BLANK_LINE)
+        )
+    }
+
+    @Test
+    fun convertsShorthandBracketsAndInfersJapaneseQuestionMarksAtZeroLatency() {
+        // Closing-less parentheticals (カッコ笑い -> （笑い）, カッコ田中さん -> （田中さん）)
+        assertEquals(
+            "それはウケる（笑い）",
+            VoiceTextFormatter.applyBasicCommands("それはウケるカッコ笑い")
+        )
+        assertEquals(
+            "それはウケる（笑い）本当ですか？",
+            VoiceTextFormatter.applyBasicCommands("それはウケるかっこわらい本当ですか。")
+        )
+        assertEquals(
+            "来週の水曜日は（田中さん）。",
+            VoiceTextFormatter.applyBasicCommands("来週の水曜日はカッコ田中さん。")
+        )
+        assertEquals(
+            "スケジュール（仮）を送ります。",
+            VoiceTextFormatter.applyBasicCommands("スケジュールカッコ仮を送ります。")
+        )
+        // Normal words starting with かっこ must remain completely untouched
+        assertEquals(
+            "カッコよく決まってかっこいいです。",
+            VoiceTextFormatter.applyBasicCommands("カッコよく決まってかっこいいです。")
+        )
+
+        // 0ms Japanese question-mark inference
+        assertEquals(
+            "明日は大丈夫ですか？",
+            VoiceTextFormatter.applyBasicCommands("明日は大丈夫ですか。")
+        )
+        assertEquals(
+            "午後2時からでよろしいでしょうか？",
+            VoiceTextFormatter.applyBasicCommands("午後2時からでよろしいでしょうか。")
+        )
+        assertEquals(
+            "来週の水曜日は来てくれるんか？",
+            VoiceTextFormatter.applyBasicCommands("来週の水曜日は来てくれるんか。")
+        )
+        assertEquals(
+            "時間は大丈夫かな？",
+            VoiceTextFormatter.applyBasicCommands("時間は大丈夫かな。")
+        )
+        assertEquals(
+            "何時だっけ？",
+            VoiceTextFormatter.applyBasicCommands("何時だっけ。")
+        )
+        assertEquals(
+            "大丈夫？",
+            VoiceTextFormatter.applyBasicCommands("大丈夫。はてな")
+        )
+
+        // Statements must NEVER be falsely converted to question marks
+        assertEquals(
+            "お疲れ様です。明日行こうかと思います。なかなか難しいですね。",
+            VoiceTextFormatter.applyBasicCommands("お疲れ様です。明日行こうかと思います。なかなか難しいですね。")
+        )
     }
 }

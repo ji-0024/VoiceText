@@ -18,6 +18,32 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Thread-safe handle for an active SSE formatting stream, ensuring cancellation
+ * reliably aborts both the initial OkHttp Call and any HTTP 400 fallback retry Call.
+ */
+class FormatStreamHandle {
+    private val canceled = AtomicBoolean(false)
+    private val currentCall = AtomicReference<Call?>(null)
+
+    internal fun attach(call: Call) {
+        currentCall.set(call)
+        if (canceled.get()) {
+            call.cancel()
+        }
+    }
+
+    fun cancel() {
+        if (canceled.compareAndSet(false, true)) {
+            currentCall.getAndSet(null)?.cancel()
+        }
+    }
+
+    fun isCanceled(): Boolean = canceled.get()
+}
 
 /**
  * Layer 2 of the Aqua Voice 3-layer formatting pipeline:
@@ -28,9 +54,9 @@ object GeminiPostFormatter {
 
     private const val REST_GENERATE_BASE_URL =
         "https://generativelanguage.googleapis.com/v1beta/models"
-    private const val CONNECT_TIMEOUT_SEC = 5L
-    private const val READ_TIMEOUT_SEC = 8L
-    private const val CALL_TIMEOUT_SEC = 10L
+    private const val CONNECT_TIMEOUT_SEC = 3L
+    private const val READ_TIMEOUT_SEC = 4L
+    private const val CALL_TIMEOUT_SEC = 6L
     // Shorter pool keep-alive (45s) avoids hanging on stale NAT/HTTP2 sockets after phone sleep or Wi-Fi switch
     private const val POOL_KEEP_ALIVE_SEC = 45L
     private const val PREWARM_INTERVAL_MS = 30_000L
@@ -120,7 +146,7 @@ object GeminiPostFormatter {
     internal fun resolveThinkingConfigEntry(modelName: String): Pair<String, Any>? {
         val lowerModel = cleanModelName(modelName).lowercase()
         return when {
-            lowerModel.startsWith("gemini-2.5-flash") -> "thinkingBudget" to 0
+            lowerModel.startsWith("gemini-2.5") -> "thinkingBudget" to 0
             lowerModel.startsWith("gemini-3") ||
                 lowerModel.startsWith("gemini-helium") ||
                 lowerModel.startsWith("gemini-carbon") ||
@@ -135,10 +161,12 @@ object GeminiPostFormatter {
         promptMode: PromptMode,
         rawText: String,
         context: CollectedTextContext,
-        includeThinkingConfig: Boolean = true
+        includeThinkingConfig: Boolean = true,
+        systemInstructionOverride: String? = null
     ): String {
         val cleanModel = cleanModelName(modelName)
-        val systemInstruction = PromptTemplates.buildSystemInstruction(promptMode, context)
+        val systemInstruction = systemInstructionOverride?.takeIf { it.isNotBlank() }
+            ?: PromptTemplates.buildSystemInstruction(promptMode, context)
         val userContent = PromptTemplates.buildUserContent(rawText, context)
 
         val generationConfig = JSONObject().apply {
@@ -198,34 +226,42 @@ object GeminiPostFormatter {
         promptMode: PromptMode,
         rawText: String,
         context: CollectedTextContext,
+        systemInstructionOverride: String? = null,
         onDelta: (String) -> Unit,
         onComplete: (String) -> Unit,
         onError: (String) -> Unit
-    ): Call {
-        return enqueueStreamFormat(
+    ): FormatStreamHandle {
+        val handle = FormatStreamHandle()
+        enqueueStreamFormat(
+            handle = handle,
             apiKey = apiKey,
             modelName = modelName,
             promptMode = promptMode,
             rawText = rawText,
             context = context,
+            systemInstructionOverride = systemInstructionOverride,
             includeThinkingConfig = true,
             onDelta = onDelta,
             onComplete = onComplete,
             onError = onError
         )
+        return handle
     }
 
     private fun enqueueStreamFormat(
+        handle: FormatStreamHandle,
         apiKey: String,
         modelName: String,
         promptMode: PromptMode,
         rawText: String,
         context: CollectedTextContext,
+        systemInstructionOverride: String?,
         includeThinkingConfig: Boolean,
         onDelta: (String) -> Unit,
         onComplete: (String) -> Unit,
         onError: (String) -> Unit
-    ): Call {
+    ) {
+        if (handle.isCanceled()) return
         val startMs = SystemClock.uptimeMillis()
         val cleanKey = apiKey.trim()
         val cleanModel = cleanModelName(modelName)
@@ -234,7 +270,8 @@ object GeminiPostFormatter {
             promptMode = promptMode,
             rawText = rawText,
             context = context,
-            includeThinkingConfig = includeThinkingConfig
+            includeThinkingConfig = includeThinkingConfig,
+            systemInstructionOverride = systemInstructionOverride
         )
         val url = "$REST_GENERATE_BASE_URL/$cleanModel:streamGenerateContent?alt=sse"
         val request = Request.Builder()
@@ -244,31 +281,41 @@ object GeminiPostFormatter {
             .build()
 
         val call = client.newCall(request)
+        handle.attach(call)
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                if (call.isCanceled()) return
+                if (handle.isCanceled() || call.isCanceled()) return
+                val elapsedMs = SystemClock.uptimeMillis() - startMs
+                val errDetail = sanitizeError("${e.javaClass.simpleName}: ${e.message ?: "ネットワークエラー"}")
+                Log.w(
+                    LiveTranscribeClient.PERF_TAG,
+                    "GeminiPostFormatter failure ($cleanModel, ${elapsedMs}ms): $errDetail"
+                )
                 evictStaleConnections()
                 onError("整文リクエスト失敗: ${sanitizeError(e.message ?: "ネットワークエラー")}")
             }
 
             override fun onResponse(call: Call, response: Response) {
-                if (call.isCanceled()) {
+                if (handle.isCanceled() || call.isCanceled()) {
                     response.close()
                     return
                 }
                 response.use { res ->
                     if (!res.isSuccessful) {
+                        val errBody = runCatching { res.body?.string()?.take(200) }.getOrNull().orEmpty()
                         Log.w(
                             LiveTranscribeClient.PERF_TAG,
-                            "GeminiPostFormatter HTTP ${res.code} ($cleanModel, thinkingCfg=$includeThinkingConfig)"
+                            "GeminiPostFormatter HTTP ${res.code} ($cleanModel, ${SystemClock.uptimeMillis() - startMs}ms, thinkingCfg=$includeThinkingConfig): ${sanitizeError(errBody)}"
                         )
-                        if (res.code == 400 && includeThinkingConfig) {
+                        if (res.code == 400 && includeThinkingConfig && !handle.isCanceled()) {
                             enqueueStreamFormat(
+                                handle = handle,
                                 apiKey = apiKey,
                                 modelName = modelName,
                                 promptMode = promptMode,
                                 rawText = rawText,
                                 context = context,
+                                systemInstructionOverride = systemInstructionOverride,
                                 includeThinkingConfig = false,
                                 onDelta = onDelta,
                                 onComplete = onComplete,
@@ -276,18 +323,20 @@ object GeminiPostFormatter {
                             )
                             return
                         }
-                        onError("整文APIエラー (HTTP ${res.code})")
+                        if (!handle.isCanceled()) {
+                            onError("整文APIエラー (HTTP ${res.code})")
+                        }
                         return
                     }
                     val source = res.body?.source()
                     if (source == null) {
-                        onError("整文レスポンスが空でした")
+                        if (!handle.isCanceled()) onError("整文レスポンスが空でした")
                         return
                     }
                     val fullBuilder = StringBuilder()
                     var firstTokenLogged = false
                     try {
-                        while (!call.isCanceled()) {
+                        while (!handle.isCanceled() && !call.isCanceled()) {
                             val line = source.readUtf8Line() ?: break
                             if (!line.startsWith("data:")) continue
                             val payload = line.removePrefix("data:").trim()
@@ -308,10 +357,12 @@ object GeminiPostFormatter {
                             }
                             if (emitted.isNotEmpty()) {
                                 fullBuilder.append(emitted)
-                                onDelta(emitted)
+                                if (!handle.isCanceled()) {
+                                    onDelta(emitted)
+                                }
                             }
                         }
-                        if (call.isCanceled()) return
+                        if (handle.isCanceled() || call.isCanceled()) return
                         val totalText = stripAccidentalCodeFence(fullBuilder.toString().trim())
                         Log.i(
                             LiveTranscribeClient.PERF_TAG,
@@ -323,7 +374,7 @@ object GeminiPostFormatter {
                             onError("整文レスポンスが空でした")
                         }
                     } catch (_: Throwable) {
-                        if (call.isCanceled()) return
+                        if (handle.isCanceled() || call.isCanceled()) return
                         evictStaleConnections()
                         val partial = stripAccidentalCodeFence(fullBuilder.toString().trim())
                         if (partial.isNotEmpty()) {
@@ -335,7 +386,6 @@ object GeminiPostFormatter {
                 }
             }
         })
-        return call
     }
 
     private fun cleanModelName(modelName: String): String {

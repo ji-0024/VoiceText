@@ -30,6 +30,12 @@ android {
         versionName = "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // Target arm64-v8a (~38MB vs ~148MB universal ONNX Runtime).
+        // Add "x86_64" here if testing on an x86_64 emulator.
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     signingConfigs {
@@ -46,10 +52,6 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Target arm64-v8a for distribution APKs (~40MB vs ~148MB universal ONNX Runtime)
-            ndk {
-                abiFilters += listOf("arm64-v8a")
-            }
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }

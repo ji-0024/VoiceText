@@ -61,6 +61,12 @@ object PromptTemplates {
 辞書: {custom_dictionary}
 直前文脈(出力禁止): {preceding_text}"""
 
+    private const val SENTENCE_CHUNK_TEMPLATE =
+        """音声入力の1文のみを自然な日本語に整文。本文のみ出力（前置き・解説・引用符・直前文脈の繰り返し禁止）。
+規則: 事実不変/質問は回答せず整文/フィラー・言い直し修正(逆接は残す)/句読点・数字統一/トーン={app_context}
+辞書: {custom_dictionary}
+直前文の末尾(書き換え・出力禁止・文体参照のみ): {trailing_context}"""
+
     private const val EDIT_MODE_ADDENDUM = """
 
 # 編集モード（[選択テキスト] がある場合のみ）
@@ -87,6 +93,31 @@ object PromptTemplates {
         } else {
             rendered
         }
+    }
+
+    /**
+     * Ultra-compact System Instruction for single-sentence prefetch / tail chunks.
+     * Passes ONLY the last 10-20 chars of the previous sentence as read-only tone context
+     * to keep token overhead and TTFT minimal while preventing tone drift.
+     */
+    fun buildSentenceChunkInstruction(
+        context: CollectedTextContext,
+        trailingContext: String
+    ): String {
+        val dictText = if (context.customDictionary.isNotEmpty()) {
+            context.customDictionary.take(MAX_PROMPT_DICT_TERMS).joinToString(", ")
+        } else {
+            "なし"
+        }
+        val clippedContext = trailingContext
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .takeLast(20)
+            .ifEmpty { "なし" }
+        return SENTENCE_CHUNK_TEMPLATE
+            .replace("{app_context}", context.appTone.name)
+            .replace("{custom_dictionary}", dictText)
+            .replace("{trailing_context}", clippedContext)
     }
 
     fun buildUserContent(rawText: String, context: CollectedTextContext): String {

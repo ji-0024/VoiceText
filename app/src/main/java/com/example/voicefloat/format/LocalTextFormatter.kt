@@ -103,12 +103,12 @@ enum class ReplacementPreset(
  */
 object LocalTextFormatter {
 
-    // Break after "。" unless:
+    // Break after sentence-ending punctuation (。/？/！) unless:
     // - already followed by a newline (with optional spaces before it)
     // - immediately before a closing bracket (」』）)》】)
     // - at end of text (followed only by whitespace / closing brackets)
     private val PERIOD_BREAK_REGEX = Regex(
-        "。(?![ \\t　]*[\\r\\n]|[」』）)》】]|[\\s」』）)》】]*$)[ \\t　]*"
+        "([。？！])(?![ \\t　]*[\\r\\n]|[」』）)》】]|[\\s」』）)》】]*$)[ \\t　]*"
     )
 
     // Guard against accidental triple+ blank lines when combining AI bullet/paragraph output with local breaks
@@ -279,13 +279,13 @@ object LocalTextFormatter {
                 return collapseLeadingExcessNewlines(formatted)
             }
 
-            // Hold trailing "。" (+ horizontal spaces) until next character arrives so we never
-            // break before end-of-text, closing brackets, or an already-present newline.
+            // Hold trailing "。" / "？" / "！" (+ horizontal spaces) until next character arrives
+            // so we never break before end-of-text, closing brackets, or an already-present newline.
             var holdStart = combined.length
             while (holdStart > 0 && isHorizontalSpace(combined[holdStart - 1])) {
                 holdStart--
             }
-            if (holdStart > 0 && combined[holdStart - 1] == '。') {
+            if (holdStart > 0 && isSentenceEndPunct(combined[holdStart - 1])) {
                 holdStart--
                 periodBuf.append(combined, holdStart, combined.length)
                 if (holdStart == 0) return ""
@@ -297,6 +297,10 @@ object LocalTextFormatter {
             return collapseLeadingExcessNewlines(
                 formatReadabilityInternal(combined, lineBreakMode, trimTrailingNewlines = false)
             )
+        }
+
+        private fun isSentenceEndPunct(c: Char): Boolean {
+            return c == '。' || c == '？' || c == '！'
         }
 
         private fun collapseLeadingExcessNewlines(chunk: String): String {
@@ -330,7 +334,7 @@ object LocalTextFormatter {
         val formatted = rawText
             .replace("\r\n", "\n")
             .replace('\r', '\n')
-            .replace(PERIOD_BREAK_REGEX, "。$separator")
+            .replace(PERIOD_BREAK_REGEX, "$1$separator")
             .replace(EXCESS_NEWLINES_REGEX, "\n\n")
         return if (trimTrailingNewlines) formatted.trimEnd('\n', '\r') else formatted
     }

@@ -21,6 +21,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
@@ -126,8 +127,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var haasPostFormatGeminiSwitch: SwitchCompat
     private lateinit var smartModeSwitch: SwitchCompat
     private lateinit var postFormatSwitch: SwitchCompat
+    private lateinit var fastStreamingFormatSwitch: SwitchCompat
     private lateinit var formatModelInput: EditText
-    private lateinit var systemPromptInput: EditText
+    private lateinit var systemPromptSummaryText: TextView
     private lateinit var customDictInput: EditText
 
     // On-device My Voice enrollment capture state
@@ -198,7 +200,7 @@ class MainActivity : AppCompatActivity() {
 
         val pad = dpToPx(16)
         val headerPadV = dpToPx(12)
-        val baseBottomPad = dpToPx(32)
+        val baseBottomPad = dpToPx(48)
 
         // Fixed opaque dark top header covering the status bar area so scrolled content
         // NEVER bleeds through behind the notification bar on Android 15 edge-to-edge.
@@ -210,7 +212,7 @@ class MainActivity : AppCompatActivity() {
         }
         topHeaderBar.addView(
             TextView(this).apply {
-                text = "AIボイスキーボード 設定"
+                text = "VoiceText 設定"
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
                 setTypeface(null, Typeface.BOLD)
@@ -255,13 +257,16 @@ class MainActivity : AppCompatActivity() {
                 pad + topBars.right,
                 headerPadV
             )
+            // Shrink rootLayout above navigation bar & IME so the ScrollView viewport never
+            // extends behind system bars or gets clipped at the bottom.
+            rootLayout.setPadding(0, 0, 0, bottomAndSides.bottom)
             container.setPadding(
                 pad + bottomAndSides.left,
                 dpToPx(12),
                 pad + bottomAndSides.right,
-                baseBottomPad + bottomAndSides.bottom
+                baseBottomPad
             )
-            windowInsets
+            WindowInsetsCompat.CONSUMED
         }
 
         // Status summary
@@ -1048,6 +1053,16 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(postFormatSwitch, matchWrapParams(bottomMarginDp = 4))
 
+        fastStreamingFormatSwitch = SwitchCompat(this).apply {
+            text = "高速ストリーミング整文（SSEリアルタイム表示・遅延短縮）"
+            isChecked = prefs.enableFastStreamingFormat
+            setPadding(0, dpToPx(4), 0, dpToPx(4))
+            setOnCheckedChangeListener { _, isChecked ->
+                prefs.enableFastStreamingFormat = isChecked
+            }
+        }
+        container.addView(fastStreamingFormatSwitch, matchWrapParams(bottomMarginDp = 4))
+
         container.addView(
             TextView(this).apply {
                 text = "※ テキストを選択した状態でマイクを押すと、上の設定に関わらず自動で「✏️ 編集モード（書き換え指示）」になります（Gemini APIキー必要）。"
@@ -1082,21 +1097,19 @@ class MainActivity : AppCompatActivity() {
         )
 
         container.addView(makeLabel("整文プロンプト"))
-        systemPromptInput = createScrollableMultilineEditText(
-            hintText = Prefs.DEFAULT_SYSTEM_PROMPT,
-            initialText = prefs.systemPrompt,
-            minLineCount = 4,
-            maxLineCount = 8
-        )
-        container.addView(systemPromptInput, matchWrapParams(bottomMarginDp = 6))
+        systemPromptSummaryText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor("#546E7A"))
+            setPadding(0, 0, 0, dpToPx(6))
+        }
+        updateSystemPromptSummary()
+        container.addView(systemPromptSummaryText)
 
         container.addView(
             Button(this).apply {
-                text = "整文プロンプトを初期値に戻す"
+                text = "✏️ 整文プロンプトを編集"
                 setOnClickListener {
-                    systemPromptInput.setText(Prefs.DEFAULT_SYSTEM_PROMPT)
-                    prefs.systemPrompt = Prefs.DEFAULT_SYSTEM_PROMPT
-                    Toast.makeText(this@MainActivity, "プロンプトを初期値に戻しました", Toast.LENGTH_SHORT).show()
+                    showSystemPromptEditorDialog()
                 }
             },
             matchWrapParams(bottomMarginDp = 12)
@@ -1105,7 +1118,7 @@ class MainActivity : AppCompatActivity() {
         // Custom dictionary
         container.addView(makeLabel("カスタム辞書（改行区切り・最大1,000語）"))
         customDictInput = createScrollableMultilineEditText(
-            hintText = "固有名詞や専門用語を1行に1つ入力\n例:\nAIボイスキーボード\n山田\n田中",
+            hintText = "固有名詞や専門用語を1行に1つ入力\n例:\nVoiceText\n山田\n田中",
             initialText = prefs.customDict,
             minLineCount = 4,
             maxLineCount = 8
@@ -1135,6 +1148,7 @@ class MainActivity : AppCompatActivity() {
             )
         )
         setContentView(rootLayout)
+        ViewCompat.requestApplyInsets(rootLayout)
     }
 
     override fun onResume() {
@@ -1166,6 +1180,8 @@ class MainActivity : AppCompatActivity() {
         fixedReplacementsSwitch.isChecked = prefs.enableFixedReplacements
         smartModeSwitch.isChecked = prefs.enableSmartMode
         postFormatSwitch.isChecked = prefs.enablePostFormat
+        fastStreamingFormatSwitch.isChecked = prefs.enableFastStreamingFormat
+        updateSystemPromptSummary()
         updateHaasModelUi()
         updateMyVoiceUi()
         updateStatusSummary()
@@ -1378,8 +1394,8 @@ class MainActivity : AppCompatActivity() {
         prefs.fixedReplacementRules = fixedRulesInput.text.toString()
         prefs.enableSmartMode = smartModeSwitch.isChecked
         prefs.enablePostFormat = postFormatSwitch.isChecked
+        prefs.enableFastStreamingFormat = fastStreamingFormatSwitch.isChecked
         prefs.formatModelName = formatModelInput.text.toString()
-        prefs.systemPrompt = systemPromptInput.text.toString()
         prefs.customDict = customDictInput.text.toString()
 
         haasThreadsInput.setText(prefs.haasNumThreads.toString())
@@ -1626,6 +1642,76 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateSystemPromptSummary() {
+        val current = prefs.systemPrompt
+        val isDefault = current.trim() == Prefs.DEFAULT_SYSTEM_PROMPT.trim()
+        val label = if (isDefault) "初期プロンプト" else "カスタム編集済み"
+        systemPromptSummaryText.text = "現在: $label（${current.length}文字・タップして別窓で編集）"
+    }
+
+    private fun showSystemPromptEditorDialog() {
+        val boxBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpToPx(8).toFloat()
+            setColor(Color.parseColor("#0D607D8B"))
+            setStroke(dpToPx(1), Color.parseColor("#55607D8B"))
+        }
+        // Unconstrained EditText inside a bounded ScrollView guarantees every single line
+        // scrolls cleanly to the very end with zero bottom-line clipping even when IME opens.
+        val promptEdit = EditText(this).apply {
+            hint = Prefs.DEFAULT_SYSTEM_PROMPT
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            gravity = Gravity.TOP or Gravity.START
+            background = null
+            setPadding(dpToPx(12), dpToPx(10), dpToPx(12), dpToPx(28))
+            setText(prefs.systemPrompt)
+        }
+        val promptScroll = ScrollView(this).apply {
+            isFillViewport = true
+            clipToPadding = false
+            background = boxBg
+            addView(
+                promptEdit,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        val dialogScrollHeight = (resources.displayMetrics.heightPixels * 0.42f)
+            .toInt()
+            .coerceIn(dpToPx(220), dpToPx(420))
+        val dialogLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpToPx(16), dpToPx(12), dpToPx(16), dpToPx(8))
+            addView(
+                promptScroll,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dialogScrollHeight
+                )
+            )
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("整文プロンプトを編集")
+            .setView(dialogLayout)
+            .setPositiveButton("保存") { _, _ ->
+                prefs.systemPrompt = promptEdit.text.toString()
+                updateSystemPromptSummary()
+                Toast.makeText(this, "整文プロンプトを保存しました", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("初期値に戻す") { _, _ ->
+                prefs.systemPrompt = Prefs.DEFAULT_SYSTEM_PROMPT
+                updateSystemPromptSummary()
+                Toast.makeText(this, "プロンプトを初期値に戻しました", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("キャンセル", null)
+            .create()
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        dialog.show()
+    }
+
     private fun showAddSingleRuleDialog() {
         val dialogLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1703,7 +1789,7 @@ class MainActivity : AppCompatActivity() {
             maxLines = maxLineCount
             setText(initialText)
             background = boxBg
-            setPadding(dpToPx(10), dpToPx(8), dpToPx(10), dpToPx(8))
+            setPadding(dpToPx(10), dpToPx(10), dpToPx(10), dpToPx(18))
             setOnTouchListener { view, event ->
                 val edit = view as? EditText
                 val canScroll = edit != null &&
@@ -1895,7 +1981,7 @@ class MainActivity : AppCompatActivity() {
             hints.add("※ マイク権限を許可してください。")
         }
         if (!imeEnabled) {
-            hints.add("※ 「① 音声キーボードを有効にする」から AIボイスキーボード をONにしてください。")
+            hints.add("※ 「① 音声キーボードを有効にする」から VoiceText をONにしてください。")
         }
         when (provider) {
             AsrProvider.HAAS_OFFLINE -> {
@@ -1985,7 +2071,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
-        private const val CLIP_LABEL = "AIボイスキーボード"
+        private const val CLIP_LABEL = "VoiceText"
         private const val DEFAULT_RULES_EXPORT_FILENAME = "voicetext_rules.txt"
         private const val MAX_IMPORT_FILE_BYTES = 2 * 1024 * 1024
         private const val MAX_ENROLL_CAPTURE_SEC = 20.0

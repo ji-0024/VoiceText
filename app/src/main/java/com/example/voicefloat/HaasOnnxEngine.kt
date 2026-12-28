@@ -135,6 +135,9 @@ class HaasOnnxEngine(
         val newSession = ActiveStreamSession(
             gen = gen,
             batchMode = wantBatch,
+            // Only split mid-speech on breath pauses when live mid-speech commit is explicitly enabled;
+            // default full-context single-pass batch inference gives the cleanest punctuation & line breaks.
+            enablePauseChunking = wantBatch && prefs.enableRealtimeLiveCommit,
             requestedChunk = desiredChunk,
             requestedRight = desiredRight,
             requestedMode = desiredMode,
@@ -181,23 +184,69 @@ class HaasOnnxEngine(
 
         val sampleCount = pcm16kMono.size / 2
         val floats = FloatArray(sampleCount)
+        var sumSq = 0.0
         var i = 0
         var b = 0
         while (i < sampleCount) {
             val lo = pcm16kMono[b].toInt() and 0xFF
             val hi = pcm16kMono[b + 1].toInt()
             val sample = (hi shl 8) or lo
-            floats[i] = sample * PCM16_INV_SCALE
+            val f = sample * PCM16_INV_SCALE
+            floats[i] = f
+            sumSq += (f * f).toDouble()
             i++
             b += 2
         }
+        val chunkRms = sqrt(sumSq / sampleCount.coerceAtLeast(1)).toFloat()
+        val whisperMode = prefs.enableWhisperMode
 
         val shouldRunStreamStep: Boolean
+        var pauseAudioSlice: FloatArray? = null
         synchronized(audioLock) {
             if (activeSession !== session || session.finished) return
             session.appendAudio(floats)
-            // In fast batch mode (default), do ZERO encoder work during recording!
-            shouldRunStreamStep = !session.batchMode && !session.finishing && session.isReadyForStep()
+            if (session.batchMode) {
+                shouldRunStreamStep = false
+                // Aqua Voice-style silence-pause mid-speech recognition:
+                // Only run a fast ~150ms slice when the user pauses >= 0.65s after >= 1.1s of speech.
+                if (session.enablePauseChunking &&
+                    !session.finishing &&
+                    session.isConfigBound &&
+                    HaasRuntimePool.isLoaded()
+                ) {
+                    val threshold = if (whisperMode) PAUSE_WHISPER_RMS_THRESHOLD else PAUSE_NORMAL_RMS_THRESHOLD
+                    if (session.updatePauseVadAndShouldFlush(sampleCount, chunkRms, threshold)) {
+                        val slice = session.copyRange(session.batchCommittedOffset, session.received)
+                        if (slice.size >= session.minSamples) {
+                            session.batchCommittedOffset = session.received
+                            session.trimBefore(session.batchCommittedOffset)
+                            pauseAudioSlice = slice
+                        }
+                    }
+                }
+            } else {
+                shouldRunStreamStep = !session.finishing && session.isReadyForStep()
+            }
+        }
+
+        val pendingPauseSlice = pauseAudioSlice
+        if (pendingPauseSlice != null) {
+            HaasRuntimePool.worker.execute {
+                if (sessionGen.get() != session.gen || session.finished) return@execute
+                try {
+                    val cfg = HaasRuntimePool.config ?: return@execute
+                    if (!session.isConfigBound) session.bindConfig(cfg)
+                    val segText = runBatchAudioSliceLocked(session, cfg, pendingPauseSlice, label = "pause")
+                    if (segText.isNotEmpty() && sessionGen.get() == session.gen && !session.finished) {
+                        session.batchCommittedParts.add(segText)
+                        val cumulative = session.batchCommittedParts.joinToString("")
+                        session.lastEmittedText = cumulative
+                        session.onPartial(cumulative)
+                    }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Haas pause-chunk error (non-fatal): ${e.message}")
+                }
+            }
         }
 
         if (shouldRunStreamStep && stepScheduled.compareAndSet(false, true)) {
@@ -321,20 +370,37 @@ class HaasOnnxEngine(
     // -------------------------------------------------------------------------
 
     private fun runBatchInferenceLocked(session: ActiveStreamSession, cfg: HaasConfig): String {
+        val remainingAudio = synchronized(audioLock) {
+            session.copyRange(session.batchCommittedOffset, session.received)
+        }
+        val tailText = if (remainingAudio.size >= session.minSamples) {
+            runBatchAudioSliceLocked(session, cfg, remainingAudio, label = "batch")
+        } else {
+            ""
+        }
+        if (tailText.isNotEmpty()) {
+            session.batchCommittedParts.add(tailText)
+        }
+        return session.batchCommittedParts.joinToString("")
+    }
+
+    private fun runBatchAudioSliceLocked(
+        session: ActiveStreamSession,
+        cfg: HaasConfig,
+        audioSlice: FloatArray,
+        label: String
+    ): String {
         val fe = HaasRuntimePool.frontend ?: return ""
         val tok = HaasRuntimePool.tokenizer ?: return ""
         val env = HaasRuntimePool.ortEnv ?: return ""
 
-        val fullAudio = synchronized(audioLock) {
-            session.copyAllAudio()
-        }
-        if (fullAudio.size < session.minSamples) {
+        if (audioSlice.size < session.minSamples) {
             return ""
         }
 
         val tStart = SystemClock.uptimeMillis()
         val trimmed = trimOuterSilence(
-            audio = fullAudio,
+            audio = audioSlice,
             sampleRate = cfg.sampleRate,
             whisperMode = prefs.enableWhisperMode
         )
@@ -415,15 +481,16 @@ class HaasOnnxEngine(
             offset += sliceLen
         }
 
-        val finalText = allTextParts.joinToString("")
+        val sliceText = allTextParts.joinToString("")
         val totalMs = SystemClock.uptimeMillis() - tStart
         val audioSec = trimmed.size.toFloat() / cfg.sampleRate.toFloat()
         Log.i(
             TAG,
             String.format(
                 Locale.US,
-                "Haas batch(%.2fs->%.2fs): mel=%dms enc=%dms dec=%dms total=%dms (EP=%s, threads=%d, focus=%.2f, len=%d)",
-                fullAudio.size.toFloat() / cfg.sampleRate.toFloat(),
+                "Haas %s(%.2fs->%.2fs): mel=%dms enc=%dms dec=%dms total=%dms (EP=%s, threads=%d, focus=%.2f, len=%d)",
+                label,
+                audioSlice.size.toFloat() / cfg.sampleRate.toFloat(),
                 audioSec,
                 totalMelMs,
                 totalEncMs,
@@ -432,10 +499,10 @@ class HaasOnnxEngine(
                 HaasRuntimePool.getActiveProviderLabel(),
                 HaasRuntimePool.loadedThreads,
                 session.speakerWeight,
-                finalText.length
+                sliceText.length
             )
         )
-        return finalText
+        return sliceText
     }
 
     // -------------------------------------------------------------------------
@@ -998,6 +1065,7 @@ class HaasOnnxEngine(
     private class ActiveStreamSession(
         val gen: Long,
         val batchMode: Boolean,
+        val enablePauseChunking: Boolean,
         val requestedChunk: Int,
         val requestedRight: Int,
         val requestedMode: String,
@@ -1027,6 +1095,13 @@ class HaasOnnxEngine(
         val labels: MutableList<Int> = ArrayList(128)
         var lastEmittedText: String = ""
 
+        // Mid-speech silence-pause chunking state (batch mode)
+        var batchCommittedOffset: Int = 0
+        val batchCommittedParts: MutableList<String> = ArrayList(8)
+        private var pauseHasSpeech: Boolean = false
+        private var pauseSpeechAccumSamples: Int = 0
+        private var pauseTrailingSilenceSamples: Int = 0
+
         private var audioBuf: FloatArray = FloatArray(16_000 * 6)
         private var audioLen: Int = 0
         var base: Int = 0
@@ -1037,6 +1112,36 @@ class HaasOnnxEngine(
 
         private var cachedMaskKey: Long = Long.MIN_VALUE
         private var cachedMasks: StreamingMasks? = null
+
+        /**
+         * Tracks speech vs. silence in 16kHz batch mode. Returns `true` when the user has
+         * spoken for >= 1.1s and paused for >= 0.65s so that segment can be recognized
+         * asynchronously in ~150ms and prefetched into Layer 2 / live commit.
+         */
+        fun updatePauseVadAndShouldFlush(
+            sampleCount: Int,
+            chunkRms: Float,
+            speechThreshold: Float
+        ): Boolean {
+            if (chunkRms >= speechThreshold) {
+                pauseHasSpeech = true
+                pauseSpeechAccumSamples += sampleCount
+                pauseTrailingSilenceSamples = 0
+                return false
+            }
+            if (!pauseHasSpeech) return false
+            pauseSpeechAccumSamples += sampleCount
+            pauseTrailingSilenceSamples += sampleCount
+            if (pauseSpeechAccumSamples >= PAUSE_MIN_SPEECH_SAMPLES &&
+                pauseTrailingSilenceSamples >= PAUSE_SILENCE_SAMPLES
+            ) {
+                pauseHasSpeech = false
+                pauseSpeechAccumSamples = 0
+                pauseTrailingSilenceSamples = 0
+                return true
+            }
+            return false
+        }
 
         fun bindConfig(cfg: HaasConfig) {
             left = cfg.streamLeft
@@ -1217,6 +1322,10 @@ class HaasOnnxEngine(
         private const val DEFAULT_CONV_RIGHT_PAD = 4
         private const val BATCH_MAX_SINGLE_SEC = 25
         private const val BATCH_CHUNK_SEC = 20
+        private const val PAUSE_MIN_SPEECH_SAMPLES = 16_000 * 11 / 10 // 1.1s minimum speech before pause split
+        private const val PAUSE_SILENCE_SAMPLES = 16_000 * 65 / 100   // 0.65s breath pause triggers async slice
+        private const val PAUSE_NORMAL_RMS_THRESHOLD = 0.014f
+        private const val PAUSE_WHISPER_RMS_THRESHOLD = 0.005f
         private const val SILENCE_FRAME_MS = 20
         private const val SILENCE_PAD_MS = 180
         private const val WHISPER_SILENCE_PAD_MS = 260

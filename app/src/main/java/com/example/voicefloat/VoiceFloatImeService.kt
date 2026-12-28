@@ -35,12 +35,16 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.example.voicefloat.format.AppTone
 import com.example.voicefloat.format.CollectedTextContext
+import com.example.voicefloat.format.FormatStreamHandle
 import com.example.voicefloat.format.GeminiPostFormatter
 import com.example.voicefloat.format.LocalTextFormatter
+import com.example.voicefloat.format.LocalTextPreprocessor
+import com.example.voicefloat.format.PromptTemplates
+import com.example.voicefloat.format.SentencePrefetchPipeline
 import com.example.voicefloat.format.TextContextCollector
-import okhttp3.Call
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.sqrt
 
 /**
  * Official Android Voice Input Method (IME) providing direct cursor insertion via InputConnection
@@ -95,7 +99,11 @@ class VoiceFloatImeService : InputMethodService() {
     private var newlineKeyButton: TextView? = null
     private var actionKeyButton: TextView? = null
 
-    private var activeFormatStreamCall: Call? = null
+    private var activeFormatStreamHandle: FormatStreamHandle? = null
+    private var activeSentencePipeline: SentencePrefetchPipeline? = null
+    private var isComposingStreamActive: Boolean = false
+    private val liveCommittedText = StringBuilder()
+    private var lastLiveCommittedChunk: String = ""
     private var sessionTextContext: CollectedTextContext = CollectedTextContext.EMPTY
     private var sessionEngineId: String = AsrEngine.ENGINE_GEMINI_LIVE
     private var stopTriggeredAtMs: Long = 0L
@@ -147,6 +155,15 @@ class VoiceFloatImeService : InputMethodService() {
             hasBackspaceRepeated = true
             performBackspace()
             mainHandler.postDelayed(this, BACKSPACE_REPEAT_MS)
+        }
+    }
+
+    private val pipelineSilenceCheckRunnable = object : Runnable {
+        override fun run() {
+            val pipeline = activeSentencePipeline ?: return
+            if (currentState != State.RECORDING && currentState != State.CONNECTING) return
+            pipeline.onSilenceCheck(SystemClock.uptimeMillis())
+            mainHandler.postDelayed(this, PIPELINE_SILENCE_POLL_MS)
         }
     }
 
@@ -340,7 +357,7 @@ class VoiceFloatImeService : InputMethodService() {
 
         val settingsBtn = makePillButton("⚙", "#2E3038", "#CCCCCC").apply {
             setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6))
-            contentDescription = "AIボイスキーボード 設定を開く"
+            contentDescription = "VoiceText 設定を開く"
             setOnClickListener { openSettingsActivity() }
         }
         topRow.addView(
@@ -556,6 +573,15 @@ class VoiceFloatImeService : InputMethodService() {
         }
     }
 
+    override fun onFinishInput() {
+        super.onFinishInput()
+        // Safety guard: when focus moves to another input field mid-formatting, cancel active
+        // network calls immediately so `setComposingText` / `finishComposingText` never misfire.
+        if (currentState != State.IDLE || isComposingStreamActive || activeFormatStreamHandle != null) {
+            cancelActiveSession()
+        }
+    }
+
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
         isBackspaceHeld = false
@@ -565,6 +591,7 @@ class VoiceFloatImeService : InputMethodService() {
         mainHandler.removeCallbacks(autoReturnRunnable)
         mainHandler.removeCallbacks(longPressRunnable)
         mainHandler.removeCallbacks(delayedPrewarmRunnable)
+        mainHandler.removeCallbacks(pipelineSilenceCheckRunnable)
         cancelActiveSession()
         geminiEngine.release()
         // Haas keeps OrtSession resident when haasIdleReleaseSec == 0 (default)
@@ -792,22 +819,111 @@ class VoiceFloatImeService : InputMethodService() {
         mainHandler.removeCallbacks(clearDoneBadgeRunnable)
         mainHandler.removeCallbacks(delayedPrewarmRunnable)
         mainHandler.removeCallbacks(autoReturnRunnable)
+        mainHandler.removeCallbacks(pipelineSilenceCheckRunnable)
         pendingPostInsertAction = PostInsertAction.NONE
         pendingNewlineCount = 0
         recordingStartedAtMs = SystemClock.uptimeMillis()
         hasReceivedPartialSpeechInSession = false
-        activeFormatStreamCall?.cancel()
-        activeFormatStreamCall = null
+        activeFormatStreamHandle?.cancel()
+        activeFormatStreamHandle = null
+        activeSentencePipeline?.cancel()
+        activeSentencePipeline = null
+        isComposingStreamActive = false
+        liveCommittedText.setLength(0)
+        lastLiveCommittedChunk = ""
 
         sessionTextContext = collectedContext
         sessionEngineId = provider.id
-        if (GeminiPostFormatter.shouldRunAiFormatting(prefs, provider.id, collectedContext)) {
+        val isSearchBar = isSearchOrUrlField(currentInputEditorInfo)
+        val aiFormattingEligible = GeminiPostFormatter.shouldRunAiFormatting(prefs, provider.id, collectedContext)
+        if (aiFormattingEligible) {
             GeminiPostFormatter.prewarmConnection(prefs.apiKey, prefs.formatModelName)
         }
 
         val sessionId = sessionCounter.incrementAndGet()
         val customDict = collectedContext.customDictionary
         val contextAppPkg = currentInputEditorInfo?.packageName
+        val isHaasBatchPause = provider == AsrProvider.HAAS_OFFLINE &&
+            prefs.haasInferenceMode == Prefs.HAAS_INFERENCE_BATCH
+
+        // Requirement 2 + Aqua Voice Live Evolution:
+        // Active for BOTH AI-formatted sessions AND pure-offline Haas Live Commit sessions
+        // (never active on search bars, password fields, or edit mode).
+        val enableLiveCommit = prefs.enableRealtimeLiveCommit &&
+            !isSearchBar &&
+            !collectedContext.isEditMode &&
+            !collectedContext.isPasswordField
+        if (prefs.enableFastStreamingFormat &&
+            !isSearchBar &&
+            !collectedContext.isEditMode &&
+            !collectedContext.isPasswordField &&
+            (aiFormattingEligible || enableLiveCommit)
+        ) {
+            val apiKeySnapshot = prefs.apiKey
+            val formatModelSnapshot = prefs.formatModelName
+            val promptModeSnapshot = prefs.promptMode
+            val enableFixedSnapshot = prefs.enableFixedReplacements
+            val fixedRulesSnapshot = prefs.fixedReplacementRules
+            val lineBreakSnapshot = prefs.lineBreakMode
+
+            val chunkFormatter = if (aiFormattingEligible) {
+                SentencePrefetchPipeline.ChunkFormatter { preprocessedChunk, trailingCtx, onComplete, onError ->
+                    val chunkInstruction = PromptTemplates.buildSentenceChunkInstruction(
+                        context = collectedContext,
+                        trailingContext = trailingCtx
+                    )
+                    GeminiPostFormatter.streamFormat(
+                        apiKey = apiKeySnapshot,
+                        modelName = formatModelSnapshot,
+                        promptMode = promptModeSnapshot,
+                        rawText = preprocessedChunk,
+                        context = collectedContext,
+                        systemInstructionOverride = chunkInstruction,
+                        onDelta = {},
+                        onComplete = onComplete,
+                        onError = onError
+                    )
+                }
+            } else {
+                // 0ms pure-offline pass-through formatter (for Haas offline live commit!)
+                SentencePrefetchPipeline.ChunkFormatter { preprocessedChunk, _, onComplete, _ ->
+                    val basic = VoiceTextFormatter.applyBasicCommands(preprocessedChunk)
+                    onComplete(basic)
+                    FormatStreamHandle()
+                }
+            }
+
+            val liveReadyCallback: ((Int, String) -> Unit)? = if (enableLiveCommit) {
+                { chunkIndex, formattedChunk ->
+                    mainHandler.post {
+                        if (sessionCounter.get() != sessionId) return@post
+                        if (currentState != State.RECORDING && currentState != State.CONNECTING) return@post
+                        commitLiveSentenceChunk(
+                            chunkIndex = chunkIndex,
+                            rawFormattedChunk = formattedChunk,
+                            enableFixed = enableFixedSnapshot,
+                            fixedRules = fixedRulesSnapshot,
+                            lineBreakMode = lineBreakSnapshot
+                        )
+                    }
+                }
+            } else {
+                null
+            }
+
+            val pipeline = SentencePrefetchPipeline(
+                context = collectedContext,
+                enableFixedReplacements = enableFixedSnapshot,
+                fixedReplacementRules = fixedRulesSnapshot,
+                formatter = chunkFormatter,
+                onOrderedChunkReady = liveReadyCallback
+            )
+            activeSentencePipeline = pipeline
+            if (!isHaasBatchPause) {
+                // Haas batch pause mode already performs audio VAD silence splitting inside HaasOnnxEngine
+                mainHandler.postDelayed(pipelineSilenceCheckRunnable, PIPELINE_SILENCE_POLL_MS)
+            }
+        }
 
         val onPartialCb: (String) -> Unit = { partial ->
             mainHandler.post {
@@ -820,6 +936,11 @@ class VoiceFloatImeService : InputMethodService() {
                     val trimmed = partial.trim()
                     if (trimmed.isNotEmpty()) {
                         hasReceivedPartialSpeechInSession = true
+                        activeSentencePipeline?.onPartialTranscript(
+                            partialRaw = trimmed,
+                            nowMs = SystemClock.uptimeMillis(),
+                            forceFlushBoundary = isHaasBatchPause
+                        )
                         statusPreviewText?.text = if (collectedContext.isEditMode) {
                             "✏️ 編集指示: $trimmed"
                         } else {
@@ -919,11 +1040,13 @@ class VoiceFloatImeService : InputMethodService() {
 
         val streamClientRef = activeStreamingClient
         val isHaasRun = activeHaasSession
+        val pipelineRef = activeSentencePipeline
         val started = audioRecorder.start(
             whisperMode = whisperOn,
             whisperBoostLevel = prefs.whisperBoostLevel,
             onAudioChunk = { pcmBytes ->
                 if (sessionCounter.get() == sessionId) {
+                    pipelineRef?.onAudioEnergy(computePcm16Rms(pcmBytes), SystemClock.uptimeMillis())
                     if (isHaasRun) {
                         haasEngine.pushAudioChunk(pcmBytes)
                     } else {
@@ -1002,8 +1125,15 @@ class VoiceFloatImeService : InputMethodService() {
         pendingNewlineCount = 0
         recordingStartedAtMs = SystemClock.uptimeMillis()
         hasReceivedPartialSpeechInSession = false
-        activeFormatStreamCall?.cancel()
-        activeFormatStreamCall = null
+        mainHandler.removeCallbacks(pipelineSilenceCheckRunnable)
+        activeSentencePipeline?.cancel()
+        activeSentencePipeline = null
+        activeFormatStreamHandle?.cancel()
+        activeFormatStreamHandle = null
+        // Never invoke finishComposingText() during cancel/field-switch/hide to prevent misfires
+        isComposingStreamActive = false
+        liveCommittedText.setLength(0)
+        lastLiveCommittedChunk = ""
         audioRecorder.stop()
         if (activeHaasSession) {
             haasEngine.cancelSession()
@@ -1017,8 +1147,19 @@ class VoiceFloatImeService : InputMethodService() {
     }
 
     private fun handleFinalTranscript(sessionId: Long, rawText: String) {
+        mainHandler.removeCallbacks(pipelineSilenceCheckRunnable)
+        val pipeline = activeSentencePipeline
+        activeSentencePipeline = null
+
         val cleaned = rawText.trim()
         if (cleaned.isEmpty()) {
+            pipeline?.cancel()
+            if (liveCommittedText.isNotEmpty()) {
+                val doneLive = liveCommittedText.toString().trimEnd('\n', '\r')
+                prefs.lastTranscript = doneLive
+                finishInsertionFeedback(doneLive)
+                return
+            }
             val action = pendingPostInsertAction
             val nlCount = pendingNewlineCount.coerceAtLeast(1)
             pendingPostInsertAction = PostInsertAction.NONE
@@ -1047,6 +1188,7 @@ class VoiceFloatImeService : InputMethodService() {
         val isEditMode = collectedContext.isEditMode
 
         if (isEditMode && prefs.apiKey.isBlank()) {
+            pipeline?.cancel()
             pendingPostInsertAction = PostInsertAction.NONE
             updateState(State.IDLE, customMessage = "編集モードにはGemini APIキーが必要です（⚙から入力）")
             return
@@ -1063,113 +1205,375 @@ class VoiceFloatImeService : InputMethodService() {
                 }
             )
 
+        val lineBreakMode = if (isSearchBar) LineBreakMode.NONE else prefs.lineBreakMode
+        val enableFixed = prefs.enableFixedReplacements
+        val fixedRules = prefs.fixedReplacementRules
+        val useFastStreaming = prefs.enableFastStreamingFormat
+
+        // Pure-offline / Layer-2-skipped path when mid-speech chunks were ALREADY live-committed:
+        // Commit ONLY the remaining un-emitted tail so already-visible sentences are NEVER duplicated!
         if (!shouldFormat) {
-            // Skip Layer 2 and pass straight to Layer 3 (LocalTextFormatter.formatReadability inside commitFormattedText)
+            if (pipeline != null && pipeline.dispatchedChunkCount() > 0 && liveCommittedText.isNotEmpty()) {
+                pipeline.finalizeWithFinalTranscript(cleaned) { plan ->
+                    mainHandler.post {
+                        if (sessionCounter.get() != sessionId) return@post
+                        for (unemitted in plan.prefetchedFormattedChunks) {
+                            commitLiveSentenceChunk(
+                                chunkIndex = -1,
+                                rawFormattedChunk = unemitted,
+                                enableFixed = enableFixed,
+                                fixedRules = fixedRules,
+                                lineBreakMode = lineBreakMode
+                            )
+                        }
+                        val tailRaw = plan.remainingTailRaw.trim()
+                        if (tailRaw.isNotEmpty()) {
+                            val tailBasic = VoiceTextFormatter.applyBasicCommands(tailRaw)
+                            val tailLayer3 = LocalTextFormatter.processLayer3(
+                                rawText = tailBasic,
+                                enableFixedReplacements = enableFixed,
+                                fixedReplacementRules = fixedRules,
+                                lineBreakMode = lineBreakMode
+                            )
+                            if (tailLayer3.isNotEmpty()) {
+                                val sepBeforeTail = computeSeparatorAfterPrefix(lastLiveCommittedChunk, lineBreakMode)
+                                val toCommit = sepBeforeTail + tailLayer3
+                                currentInputConnection?.commitText(toCommit, 1)
+                                liveCommittedText.append(toCommit)
+                                lastLiveCommittedChunk = tailLayer3
+                                lastDeletedAllText = null
+                                lastInsertedLength = liveCommittedText.length
+                                updateUndoAvailability()
+                                vibrateShort()
+                            }
+                        }
+                        val totalText = liveCommittedText.toString().trimEnd('\n', '\r')
+                        prefs.lastTranscript = totalText
+                        val totalMs = if (stopTriggeredAtMs > 0L) SystemClock.uptimeMillis() - stopTriggeredAtMs else -1L
+                        Log.i(LiveTranscribeClient.PERF_TAG, "IME stop->liveOfflineDone: ${totalMs}ms (len=${totalText.length})")
+                        finishInsertionFeedback(totalText)
+                    }
+                }
+                return
+            }
+            pipeline?.cancel()
+            // Skip Layer 2 and pass straight to Layer 3 (LocalTextFormatter inside commitFormattedText)
             val basic = VoiceTextFormatter.applyBasicCommands(cleaned)
             commitFormattedText(if (isSearchBar) sanitizeForSearchField(basic) else basic)
             return
         }
 
-        // Layer 2 (SSE streaming) -> Layer 3 sliding window (1. applyFixedReplacements -> 2. formatReadability) -> commitText
-        activeFormatStreamCall?.cancel()
-        var streamedChars = 0
-        var firstChunkLogged = false
-        val lineBreakMode = if (isSearchBar) LineBreakMode.NONE else prefs.lineBreakMode
-        val enableFixed = prefs.enableFixedReplacements
-        val fixedRules = prefs.fixedReplacementRules
-        val streamLayer3 = LocalTextFormatter.createStreamProcessor(
-            enableFixedReplacements = enableFixed,
-            fixedReplacementRules = fixedRules,
-            lineBreakMode = lineBreakMode
-        )
+        // Requirement 2: If sentences were prefetched (and/or live-committed) mid-speech,
+        // flush only any un-emitted prefetched chunks in order and SSE-stream ONLY the final sentence!
+        if (useFastStreaming && pipeline != null && pipeline.dispatchedChunkCount() > 0 && !isEditMode && !isSearchBar) {
+            pipeline.finalizeWithFinalTranscript(cleaned) { plan ->
+                mainHandler.post {
+                    if (sessionCounter.get() != sessionId) return@post
+                    if (plan.prefetchedFormattedChunks.isNotEmpty()) {
+                        for (unemitted in plan.prefetchedFormattedChunks) {
+                            commitLiveSentenceChunk(
+                                chunkIndex = -1,
+                                rawFormattedChunk = unemitted,
+                                enableFixed = enableFixed,
+                                fixedRules = fixedRules,
+                                lineBreakMode = lineBreakMode
+                            )
+                        }
+                        val ttft = if (stopTriggeredAtMs > 0L) SystemClock.uptimeMillis() - stopTriggeredAtMs else -1L
+                        Log.i(
+                            LiveTranscribeClient.PERF_TAG,
+                            "IME stop->prefetchedPrefixInserted: ${ttft}ms (chunks=${plan.prefetchedFormattedChunks.size}, liveTotalLen=${liveCommittedText.length})"
+                        )
+                    }
 
-        fun commitStreamSegment(segment: String) {
-            if (segment.isEmpty()) return
-            val outSegment = if (isSearchBar) segment.replace('\n', ' ') else segment
-            if (outSegment.isEmpty()) return
-            if (!firstChunkLogged) {
-                firstChunkLogged = true
-                val ttft = if (stopTriggeredAtMs > 0L) SystemClock.uptimeMillis() - stopTriggeredAtMs else -1L
-                Log.i(LiveTranscribeClient.PERF_TAG, "IME stop->firstCharInserted: ${ttft}ms (edit=$isEditMode)")
-                vibrateShort()
+                    val tailRaw = plan.remainingTailRaw.trim()
+                    if (tailRaw.isEmpty()) {
+                        val doneAll = liveCommittedText.toString().trimEnd('\n', '\r')
+                        if (doneAll.isNotEmpty()) {
+                            prefs.lastTranscript = doneAll
+                            finishInsertionFeedback(doneAll)
+                        } else {
+                            updateState(State.IDLE, customMessage = "音声が認識されませんでした")
+                        }
+                        return@post
+                    }
+
+                    // Insert separator between already-committed sentence(s) and the incoming final sentence
+                    val sepBeforeTail = computeSeparatorAfterPrefix(lastLiveCommittedChunk, lineBreakMode)
+                    if (sepBeforeTail.isNotEmpty()) {
+                        currentInputConnection?.commitText(sepBeforeTail, 1)
+                        liveCommittedText.append(sepBeforeTail)
+                        lastInsertedLength = liveCommittedText.length
+                        updateUndoAvailability()
+                    }
+                    val prefixCommittedText = liveCommittedText.toString()
+
+                    // Requirement 3: 0ms local preprocessor before sending the final sentence
+                    val preprocessedTail = LocalTextPreprocessor.preprocessForLlm(
+                        rawText = tailRaw,
+                        enableFixedReplacements = enableFixed,
+                        fixedReplacementRules = fixedRules
+                    ).ifEmpty { tailRaw }
+
+                    val tailInstruction = if (prefixCommittedText.isNotEmpty()) {
+                        PromptTemplates.buildSentenceChunkInstruction(
+                            context = collectedContext,
+                            trailingContext = plan.trailingContextForTail
+                        )
+                    } else {
+                        null
+                    }
+                    startFormattedStreaming(
+                        sessionId = sessionId,
+                        rawFallbackText = tailRaw,
+                        preprocessedForLlm = preprocessedTail,
+                        collectedContext = collectedContext,
+                        systemInstructionOverride = tailInstruction,
+                        isSearchBar = isSearchBar,
+                        isEditMode = isEditMode,
+                        lineBreakMode = lineBreakMode,
+                        enableFixed = enableFixed,
+                        fixedRules = fixedRules,
+                        useComposingRealtime = true,
+                        alreadyCommittedPrefix = prefixCommittedText
+                    )
+                }
             }
-            val ic = currentInputConnection
-            if (ic != null) {
-                ic.commitText(outSegment, 1)
-                lastDeletedAllText = null
-                streamedChars += outSegment.length
-                lastInsertedLength = streamedChars
-                updateUndoAvailability()
-            }
+            return
         }
 
-        activeFormatStreamCall = GeminiPostFormatter.streamFormat(
+        pipeline?.cancel()
+
+        // Requirement 3: 0ms local preprocessing before calling Gemini API
+        val preprocessed = LocalTextPreprocessor.preprocessForLlm(
+            rawText = cleaned,
+            enableFixedReplacements = enableFixed,
+            fixedReplacementRules = fixedRules
+        ).ifEmpty { cleaned }
+
+        startFormattedStreaming(
+            sessionId = sessionId,
+            rawFallbackText = cleaned,
+            preprocessedForLlm = preprocessed,
+            collectedContext = collectedContext,
+            systemInstructionOverride = null,
+            isSearchBar = isSearchBar,
+            isEditMode = isEditMode,
+            lineBreakMode = lineBreakMode,
+            enableFixed = enableFixed,
+            fixedRules = fixedRules,
+            useComposingRealtime = useFastStreaming,
+            alreadyCommittedPrefix = ""
+        )
+    }
+
+    /**
+     * Requirement 1: Streams Gemini SSE (`streamGenerateContent?alt=sse`) and updates the
+     * target input field in real time via `setComposingText(accumulatedText, 1)`, then
+     * commits cleanly with `finishComposingText()`. Falls back safely to raw or partial text
+     * on error/timeout and cancels immediately on hide/field-switch/cancel.
+     */
+    private fun startFormattedStreaming(
+        sessionId: Long,
+        rawFallbackText: String,
+        preprocessedForLlm: String,
+        collectedContext: CollectedTextContext,
+        systemInstructionOverride: String?,
+        isSearchBar: Boolean,
+        isEditMode: Boolean,
+        lineBreakMode: LineBreakMode,
+        enableFixed: Boolean,
+        fixedRules: String,
+        useComposingRealtime: Boolean,
+        alreadyCommittedPrefix: String
+    ) {
+        activeFormatStreamHandle?.cancel()
+        val rawAccumulated = StringBuilder()
+        var lastDisplayText = ""
+        var firstChunkLogged = alreadyCommittedPrefix.isNotEmpty()
+
+        fun renderForField(source: String): String {
+            val layer3 = LocalTextFormatter.processLayer3(
+                rawText = source,
+                enableFixedReplacements = enableFixed,
+                fixedReplacementRules = fixedRules,
+                lineBreakMode = lineBreakMode
+            )
+            return if (isSearchBar) sanitizeForSearchField(layer3) else layer3
+        }
+
+        activeFormatStreamHandle = GeminiPostFormatter.streamFormat(
             apiKey = prefs.apiKey,
             modelName = prefs.formatModelName,
             promptMode = prefs.promptMode,
-            rawText = cleaned,
+            rawText = preprocessedForLlm,
             context = collectedContext,
+            systemInstructionOverride = systemInstructionOverride,
             onDelta = { delta ->
                 mainHandler.post {
                     if (sessionCounter.get() != sessionId) return@post
-                    val readyChunk = streamLayer3.push(delta)
-                    if (readyChunk.isNotEmpty()) {
-                        commitStreamSegment(readyChunk)
+                    rawAccumulated.append(delta)
+                    if (!useComposingRealtime) return@post
+
+                    val displayText = renderForField(rawAccumulated.toString())
+                    if (displayText.isEmpty() || displayText == lastDisplayText) return@post
+                    lastDisplayText = displayText
+
+                    if (!firstChunkLogged) {
+                        firstChunkLogged = true
+                        val ttft = if (stopTriggeredAtMs > 0L) SystemClock.uptimeMillis() - stopTriggeredAtMs else -1L
+                        Log.i(LiveTranscribeClient.PERF_TAG, "IME stop->firstComposingChar: ${ttft}ms (edit=$isEditMode)")
+                        vibrateShort()
+                    }
+                    val ic = currentInputConnection
+                    if (ic != null) {
+                        isComposingStreamActive = true
+                        ic.setComposingText(displayText, 1)
+                        lastDeletedAllText = null
+                        lastInsertedLength = alreadyCommittedPrefix.length + displayText.length
+                        updateUndoAvailability()
                     }
                 }
             },
             onComplete = { fullFormatted ->
                 mainHandler.post {
                     if (sessionCounter.get() != sessionId) return@post
-                    activeFormatStreamCall = null
-                    val finalTail = streamLayer3.finish()
-                    if (finalTail.isNotEmpty()) {
-                        commitStreamSegment(finalTail)
-                    }
-                    val totalMs = if (stopTriggeredAtMs > 0L) SystemClock.uptimeMillis() - stopTriggeredAtMs else -1L
-                    Log.i(LiveTranscribeClient.PERF_TAG, "IME stop->streamDone: ${totalMs}ms (chars=$streamedChars, edit=$isEditMode)")
+                    activeFormatStreamHandle = null
                     val finalClean = VoiceTextFormatter.normalizeWhitespace(fullFormatted)
-                    if (streamedChars == 0 && finalClean.isNotEmpty()) {
-                        commitFormattedText(finalClean)
+                    val finalDisplay = renderForField(finalClean)
+                    val totalMs = if (stopTriggeredAtMs > 0L) SystemClock.uptimeMillis() - stopTriggeredAtMs else -1L
+                    Log.i(
+                        LiveTranscribeClient.PERF_TAG,
+                        "IME stop->streamDone: ${totalMs}ms (len=${finalDisplay.length}, composing=$useComposingRealtime, edit=$isEditMode)"
+                    )
+
+                    if (useComposingRealtime) {
+                        val ic = currentInputConnection
+                        if (ic != null && finalDisplay.isNotEmpty()) {
+                            ic.setComposingText(finalDisplay, 1)
+                            ic.finishComposingText()
+                            isComposingStreamActive = false
+                            if (!firstChunkLogged) vibrateShort()
+                            lastDeletedAllText = null
+                            val combinedAll = alreadyCommittedPrefix + finalDisplay
+                            lastInsertedLength = combinedAll.length
+                            updateUndoAvailability()
+                            prefs.lastTranscript = combinedAll
+                            finishInsertionFeedback(combinedAll)
+                        } else if (isComposingStreamActive && ic != null) {
+                            ic.finishComposingText()
+                            isComposingStreamActive = false
+                            val combinedAll = alreadyCommittedPrefix + lastDisplayText
+                            prefs.lastTranscript = combinedAll
+                            finishInsertionFeedback(combinedAll)
+                        } else {
+                            isComposingStreamActive = false
+                            commitFormattedText(finalClean)
+                        }
                     } else {
-                        val finalText = LocalTextFormatter.processLayer3(
-                            rawText = finalClean,
-                            enableFixedReplacements = enableFixed,
-                            fixedReplacementRules = fixedRules,
-                            lineBreakMode = lineBreakMode
-                        ).let { if (isSearchBar) sanitizeForSearchField(it) else it }
-                        prefs.lastTranscript = finalText
-                        finishInsertionFeedback(finalText)
+                        isComposingStreamActive = false
+                        commitFormattedText(finalClean)
                     }
                 }
             },
             onError = { errMsg ->
                 mainHandler.post {
                     if (sessionCounter.get() != sessionId) return@post
-                    activeFormatStreamCall = null
-                    if (streamedChars > 0) {
-                        val remainingTail = streamLayer3.finish()
-                        if (remainingTail.isNotEmpty()) {
-                            commitStreamSegment(remainingTail)
-                        }
-                        finishInsertionFeedback(prefs.lastTranscript)
+                    activeFormatStreamHandle = null
+                    if (useComposingRealtime && isComposingStreamActive && lastDisplayText.isNotEmpty()) {
+                        // Keep all text already streamed into the composing span instead of discarding it!
+                        currentInputConnection?.finishComposingText()
+                        isComposingStreamActive = false
+                        val combinedAll = alreadyCommittedPrefix + lastDisplayText
+                        prefs.lastTranscript = combinedAll
+                        finishInsertionFeedback(combinedAll, warningNote = "$errMsg（途中まで確定）")
                     } else {
+                        isComposingStreamActive = false
                         if (isEditMode) {
                             // Never overwrite selected text with the spoken rewrite instruction on failure
                             pendingPostInsertAction = PostInsertAction.NONE
                             updateState(State.IDLE, customMessage = "$errMsg（選択テキストは保持しました）")
                         } else {
                             // Safe fallback: raw recognized text + Layer 3 (fixed replacements -> formatReadability)
-                            val fallback = VoiceTextFormatter.applyBasicCommands(cleaned)
-                            commitFormattedText(
-                                if (isSearchBar) sanitizeForSearchField(fallback) else fallback,
-                                warningNote = "$errMsg（原文を挿入）"
-                            )
+                            val fallback = VoiceTextFormatter.applyBasicCommands(rawFallbackText)
+                            val fallbackDisplay = renderForField(fallback)
+                            val ic = currentInputConnection
+                            if (ic != null && fallbackDisplay.isNotEmpty()) {
+                                ic.commitText(fallbackDisplay, 1)
+                                if (!firstChunkLogged) vibrateShort()
+                                lastDeletedAllText = null
+                                val combinedAll = alreadyCommittedPrefix + fallbackDisplay
+                                lastInsertedLength = combinedAll.length
+                                updateUndoAvailability()
+                                prefs.lastTranscript = combinedAll
+                                finishInsertionFeedback(combinedAll, warningNote = "$errMsg（原文を挿入）")
+                            } else {
+                                updateState(State.IDLE, customMessage = errMsg)
+                            }
                         }
                     }
                 }
             }
         )
+    }
+
+    private fun commitLiveSentenceChunk(
+        chunkIndex: Int,
+        rawFormattedChunk: String,
+        enableFixed: Boolean,
+        fixedRules: String,
+        lineBreakMode: LineBreakMode
+    ) {
+        val cleaned = VoiceTextFormatter.normalizeWhitespace(rawFormattedChunk)
+        if (cleaned.isEmpty()) return
+        val chunkLayer3 = LocalTextFormatter.processLayer3(
+            rawText = cleaned,
+            enableFixedReplacements = enableFixed,
+            fixedReplacementRules = fixedRules,
+            lineBreakMode = lineBreakMode
+        )
+        if (chunkLayer3.isEmpty()) return
+
+        val sepBefore = computeSeparatorAfterPrefix(lastLiveCommittedChunk, lineBreakMode)
+        val toCommit = sepBefore + chunkLayer3
+        val ic = currentInputConnection ?: return
+        ic.commitText(toCommit, 1)
+        liveCommittedText.append(toCommit)
+        lastLiveCommittedChunk = chunkLayer3
+        lastDeletedAllText = null
+        lastInsertedLength = liveCommittedText.length
+        updateUndoAvailability()
+        if (chunkIndex >= 0) {
+            Log.i(
+                LiveTranscribeClient.PERF_TAG,
+                "IME liveChunkCommitted (idx=$chunkIndex, len=${toCommit.length}, total=${liveCommittedText.length})"
+            )
+        }
+    }
+
+    private fun computeSeparatorAfterPrefix(prefixLayer3: String, mode: LineBreakMode): String {
+        if (mode == LineBreakMode.NONE || prefixLayer3.isEmpty()) return ""
+        val trimmed = prefixLayer3.trimEnd(' ', '\t', '　', '」', '』', '）', ')', '》', '】')
+        val endsSentence = trimmed.endsWith('。') || trimmed.endsWith('？') || trimmed.endsWith('！')
+        if (!endsSentence) return ""
+        return if (mode == LineBreakMode.BLANK_LINE) "\n\n" else "\n"
+    }
+
+    private fun computePcm16Rms(pcmBytes: ByteArray): Float {
+        if (pcmBytes.size < 2) return 0f
+        var sumSq = 0.0
+        var count = 0
+        // Stride by 8 bytes (4 samples) for near-zero CPU overhead (~0.01ms per 100ms chunk)
+        var i = 0
+        while (i + 1 < pcmBytes.size) {
+            val lo = pcmBytes[i].toInt() and 0xFF
+            val hi = pcmBytes[i + 1].toInt()
+            val sample = ((hi shl 8) or lo).toShort() / 32768.0
+            sumSq += sample * sample
+            count++
+            i += 8
+        }
+        return if (count > 0) sqrt(sumSq / count).toFloat() else 0f
     }
 
     private fun commitFormattedText(text: String, warningNote: String? = null) {
@@ -1706,10 +2110,8 @@ class VoiceFloatImeService : InputMethodService() {
         context: CollectedTextContext
     ): Boolean {
         if (context.isEditMode) return true
-        if (text.length > SHORT_BYPASS_MAX_CHARS) return true
         if (VOICE_COMMAND_HINT_REGEX.containsMatchIn(text)) return true
-        if (context.precedingText.isNotBlank()) return true
-        if (context.appTone == AppTone.BUSINESS) return true
+        if (text.length > SHORT_BYPASS_MAX_CHARS) return true
         if (text.contains('\n') || text.count { it == '。' || it == '、' } >= 2) return true
         return false
     }
@@ -1789,9 +2191,10 @@ class VoiceFloatImeService : InputMethodService() {
         private const val BACKSPACE_SWIPE_ARM_DP = 44
         private const val BACKSPACE_SWIPE_CANCEL_DP = 24
         private const val MULTI_NEWLINE_GRACE_MS = 1400L
+        private const val PIPELINE_SILENCE_POLL_MS = 250L
         private const val MAX_QUEUED_NEWLINES = 5
         private const val MAX_DELETE_SWEEP_CHARS = 10_000
-        private const val SHORT_BYPASS_MAX_CHARS = 6
+        private const val SHORT_BYPASS_MAX_CHARS = 14
 
         private val VOICE_COMMAND_HINT_REGEX = Regex(
             "スペース|かっこ|カッコ|括弧|改行|段落|空行|はてな|びっくり|えーと|あのー|えっと|いや|じゃなくて"

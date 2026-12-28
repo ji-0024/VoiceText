@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">AIボイスキーボード</string>
-    <string name="ime_service_label">AIボイスキーボード</string>
-    <string name="ime_subtype_label">日本語（AI音声入力）</string>
+    <string name="app_name">VoiceText</string>
+    <string name="ime_service_label">VoiceText</string>
+    <string name="ime_subtype_label">日本語（VoiceText）</string>
 </resources>

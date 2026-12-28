@@ -96,6 +96,17 @@ class Prefs(context: Context) {
                     editor.putInt(KEY_HAAS_NUM_THREADS, detectedRamProfile.defaultNumThreads)
                 }
             }
+            if (currentVersion < 11) {
+                // v11: Migrate slow/stalling experimental alias (gemini-helium) to fast Flash-Lite GA
+                val currentFormatModel = prefs.getString(KEY_FORMAT_MODEL_NAME, null)?.trim()
+                if (currentFormatModel.equals("gemini-helium", ignoreCase = true)) {
+                    editor.putString(KEY_FORMAT_MODEL_NAME, DEFAULT_FORMAT_MODEL_NAME)
+                }
+            }
+            if (currentVersion < 12) {
+                // v12: Default off mid-speech pause-chopping live commit for clean full-context line breaks
+                editor.putBoolean(KEY_ENABLE_REALTIME_LIVE_COMMIT, DEFAULT_ENABLE_REALTIME_LIVE_COMMIT)
+            }
             editor.putInt(KEY_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION)
             editor.apply()
         }
@@ -246,6 +257,24 @@ class Prefs(context: Context) {
             prefs.edit().putBoolean(KEY_POST_FORMAT_WITH_GEMINI, value).apply()
         }
 
+    var enableFastStreamingFormat: Boolean
+        get() = prefs.getBoolean(
+            KEY_ENABLE_FAST_STREAMING_FORMAT,
+            DEFAULT_ENABLE_FAST_STREAMING_FORMAT
+        )
+        set(value) {
+            prefs.edit().putBoolean(KEY_ENABLE_FAST_STREAMING_FORMAT, value).apply()
+        }
+
+    var enableRealtimeLiveCommit: Boolean
+        get() = prefs.getBoolean(
+            KEY_ENABLE_REALTIME_LIVE_COMMIT,
+            DEFAULT_ENABLE_REALTIME_LIVE_COMMIT
+        )
+        set(value) {
+            prefs.edit().putBoolean(KEY_ENABLE_REALTIME_LIVE_COMMIT, value).apply()
+        }
+
     var promptMode: PromptMode
         get() = PromptMode.fromPrefValue(
             prefs.getString(KEY_PROMPT_MODE, DEFAULT_PROMPT_MODE.prefValue)
@@ -369,7 +398,7 @@ class Prefs(context: Context) {
         const val PREFS_NAME = "voicefloat_prefs"
 
         private const val KEY_SCHEMA_VERSION = "prefs_schema_version"
-        private const val CURRENT_SCHEMA_VERSION = 10
+        private const val CURRENT_SCHEMA_VERSION = 12
 
         const val KEY_ASR_PROVIDER = "asr_provider"
         const val KEY_ASR_ENGINE = "asr_engine"
@@ -452,6 +481,8 @@ class Prefs(context: Context) {
         const val KEY_ENABLE_SMART_MODE = "enable_smart_mode"
         const val KEY_ENABLE_POST_FORMAT = "enable_post_format"
         const val KEY_POST_FORMAT_WITH_GEMINI = "post_format_with_gemini"
+        const val KEY_ENABLE_FAST_STREAMING_FORMAT = "enable_fast_streaming_format"
+        const val KEY_ENABLE_REALTIME_LIVE_COMMIT = "enable_realtime_live_commit"
         const val KEY_PROMPT_MODE = "prompt_mode"
         const val KEY_ENABLE_CONTEXT_BEFORE_CURSOR = "enable_context_before_cursor"
         const val KEY_ENABLE_AUTO_APP_TONE = "enable_auto_app_tone"
@@ -464,6 +495,8 @@ class Prefs(context: Context) {
         const val KEY_MY_VOICE_FOCUS_STRENGTH = "my_voice_focus_strength"
 
         const val DEFAULT_POST_FORMAT_WITH_GEMINI = false
+        const val DEFAULT_ENABLE_FAST_STREAMING_FORMAT = true
+        const val DEFAULT_ENABLE_REALTIME_LIVE_COMMIT = false
         val DEFAULT_PROMPT_MODE = PromptMode.STANDARD
         const val DEFAULT_ENABLE_CONTEXT_BEFORE_CURSOR = true
         const val DEFAULT_ENABLE_AUTO_APP_TONE = true
