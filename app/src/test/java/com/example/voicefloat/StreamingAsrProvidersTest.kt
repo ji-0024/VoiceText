@@ -52,7 +52,7 @@ class StreamingAsrProvidersTest {
 
         val startCmd = AmiVoiceAsrClient.buildStartCommand("  SECRET_APPKEY  ")
         assertEquals(
-            "s lsb16k -a-general authorization=SECRET_APPKEY resultUpdatedInterval=300",
+            "s LSB16K -a-general resultUpdatedInterval=300 authorization=SECRET_APPKEY",
             startCmd
         )
 
@@ -64,6 +64,10 @@ class StreamingAsrProvidersTest {
         assertEquals(
             AmiVoiceAsrClient.ParsedEvent.StartError("invalid authorization"),
             AmiVoiceAsrClient.parseServerEvent("s invalid authorization")
+        )
+        assertEquals(
+            AmiVoiceAsrClient.ParsedEvent.AudioError("can't feed audio"),
+            AmiVoiceAsrClient.parseServerEvent("p can't feed audio")
         )
         assertEquals(
             AmiVoiceAsrClient.ParsedEvent.Interim("おはようございます"),

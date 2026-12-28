@@ -25,7 +25,7 @@ enum class AsrProvider(
     ),
     AMIVOICE(
         id = "amivoice",
-        displayName = "AmiVoice API（日本語特化・実機未検証）",
+        displayName = "AmiVoice API（日本語特化）",
         shortLabel = "AmiVoice",
         isOffline = false
     ),

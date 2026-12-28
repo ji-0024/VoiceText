@@ -76,9 +76,11 @@ class AmiVoiceAsrClient(
         }
 
         val endpoint = buildEndpointUrl(noLog)
+        Log.i(LiveTranscribeClient.PERF_TAG, "AmiVoice connecting: $endpoint (grammar=$engineGrammar)")
         val request = Request.Builder().url(endpoint).build()
         val ws = sharedClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                Log.i(LiveTranscribeClient.PERF_TAG, "AmiVoice WS open (HTTP ${response.code}), sending s LSB16K")
                 val startCmd = buildStartCommand(cleanKey, engineGrammar)
                 webSocket.send(startCmd)
             }
@@ -92,10 +94,11 @@ class AmiVoiceAsrClient(
                     if (released) return
                     buildCombinedTranscriptLocked()
                 }
+                val codeNote = response?.code?.let { " (HTTP $it)" }.orEmpty()
+                Log.w(LiveTranscribeClient.PERF_TAG, "AmiVoice WS failure$codeNote: ${t.message}")
                 if (fallbackText.isNotEmpty()) {
                     dispatchFinal(fallbackText, closeSocket = false)
                 } else {
-                    val codeNote = response?.code?.let { " (HTTP $it)" }.orEmpty()
                     dispatchError("AmiVoice接続エラー$codeNote: ${t.message ?: "ネットワークエラー"}")
                 }
             }
@@ -109,10 +112,12 @@ class AmiVoiceAsrClient(
                     if (released) return
                     buildCombinedTranscriptLocked()
                 }
+                Log.i(LiveTranscribeClient.PERF_TAG, "AmiVoice WS closed (code=$code, reason=$reason, stopReq=$stopRequested, len=${textSoFar.length})")
                 if (stopRequested || textSoFar.isNotEmpty()) {
                     dispatchFinal(textSoFar, closeSocket = false)
                 } else {
-                    dispatchError("AmiVoice接続が終了しました (code=$code)")
+                    val reasonNote = if (reason.isNotBlank()) " / $reason" else ""
+                    dispatchError("AmiVoice接続が終了しました (code=$code$reasonNote)")
                 }
             }
         })
@@ -197,6 +202,7 @@ class AmiVoiceAsrClient(
         if (message.isEmpty()) return
         when (val event = parseServerEvent(message)) {
             is ParsedEvent.StartOk -> {
+                Log.i(LiveTranscribeClient.PERF_TAG, "AmiVoice start accepted (s OK)")
                 val queued: List<ByteArray>
                 val shouldSendEnd: Boolean
                 synchronized(lock) {
@@ -216,7 +222,21 @@ class AmiVoiceAsrClient(
             }
 
             is ParsedEvent.StartError -> {
+                Log.w(LiveTranscribeClient.PERF_TAG, "AmiVoice start error: ${event.message}")
                 dispatchError("AmiVoice開始エラー: ${event.message}")
+            }
+
+            is ParsedEvent.AudioError -> {
+                Log.w(LiveTranscribeClient.PERF_TAG, "AmiVoice audio error: ${event.message}")
+                val textSoFar = synchronized(lock) {
+                    if (released) return
+                    buildCombinedTranscriptLocked()
+                }
+                if (textSoFar.isNotEmpty()) {
+                    dispatchFinal(textSoFar, closeSocket = true)
+                } else {
+                    dispatchError("AmiVoice音声送信エラー: ${event.message}")
+                }
             }
 
             is ParsedEvent.Interim -> {
@@ -259,6 +279,7 @@ class AmiVoiceAsrClient(
             }
 
             is ParsedEvent.EndError -> {
+                Log.w(LiveTranscribeClient.PERF_TAG, "AmiVoice end error: ${event.message}")
                 val textSoFar = synchronized(lock) {
                     if (released) return
                     buildCombinedTranscriptLocked()
@@ -344,6 +365,7 @@ class AmiVoiceAsrClient(
     internal sealed class ParsedEvent {
         data object StartOk : ParsedEvent()
         data class StartError(val message: String) : ParsedEvent()
+        data class AudioError(val message: String) : ParsedEvent()
         data class Interim(val text: String) : ParsedEvent()
         data class FinalSegment(val text: String) : ParsedEvent()
         data object EndOk : ParsedEvent()
@@ -379,7 +401,8 @@ class AmiVoiceAsrClient(
         }
 
         internal fun buildStartCommand(appKey: String, grammar: String = DEFAULT_GRAMMAR): String {
-            return "s lsb16k $grammar authorization=${appKey.trim()} resultUpdatedInterval=300"
+            // AmiVoice WRP requires uppercase codec name `LSB16K`
+            return "s LSB16K $grammar resultUpdatedInterval=300 authorization=${appKey.trim()}"
         }
 
         internal fun buildAudioBinaryFrame(pcmBytes: ByteArray): ByteArray {
@@ -395,8 +418,9 @@ class AmiVoiceAsrClient(
             val payload = if (raw.length > 2 && raw[1] == ' ') raw.substring(2).trim() else raw.substring(1).trim()
             return when (code) {
                 's' -> if (payload.isEmpty()) ParsedEvent.StartOk else ParsedEvent.StartError(payload)
+                'p' -> if (payload.isEmpty()) ParsedEvent.Ignored else ParsedEvent.AudioError(payload)
                 'e' -> if (payload.isEmpty()) ParsedEvent.EndOk else ParsedEvent.EndError(payload)
-                'U' -> ParsedEvent.Interim(extractTextFromJson(payload))
+                'U' -> ParsedEvent.Interim(extractTextFromJson(payload).removeSuffix("...").trim())
                 'A' -> ParsedEvent.FinalSegment(extractTextFromJson(payload))
                 else -> ParsedEvent.Ignored
             }
@@ -406,7 +430,14 @@ class AmiVoiceAsrClient(
             if (jsonPayload.isEmpty()) return ""
             return try {
                 val root = JSONObject(jsonPayload)
-                root.optString("text", "").trim()
+                val direct = root.optString("text", "").trim()
+                if (direct.isNotEmpty()) return direct
+                val results = root.optJSONArray("results")
+                if (results != null && results.length() > 0) {
+                    results.optJSONObject(0)?.optString("text", "")?.trim().orEmpty()
+                } else {
+                    ""
+                }
             } catch (_: Throwable) {
                 // Lightweight fallback parser when running unit tests without org.json implementation
                 val match = Regex("\"text\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"").find(jsonPayload)

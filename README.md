@@ -16,7 +16,7 @@
 - **Haas-ja-v1.5（オフライン）【デフォルト】**: API キー不要・端末内 ONNX（INT8 量子化）推論。一括高速モードにより録音中 CPU 負荷を抑えつつ低遅延で確定します。
 - **Google Gemini Live**: WebSocket 双方向ストリーミングによる高精度な日本語文字起こし（プリウォーム接続対応）。
 - **Deepgram（Nova-3 日本語）**: `model=nova-3&language=ja`（16kHz linear16）による超低遅延 WebSocket ストリーミング。
-- **AmiVoice API（日本語特化・実機未検証）**: 国産 WebSocket（WRP）対応・ログ保存なし（`/v1/nolog/`）切替スイッチ付き。
+- **AmiVoice API（日本語特化）**: 国産 WebSocket（WRP / `LSB16K`）対応・ログ保存なし（`/v1/nolog/`）切替スイッチ付き。
 
 ### 2. RAM 容量に応じた Haas 自動チューニング
 端末の搭載メモリ（`ActivityManager.MemoryInfo.totalMem`）に応じて、Haas モデルの常駐・スレッド設定を自動で最適化します。
@@ -54,9 +54,7 @@
 | **Haas-ja-v1.5（オフライン）** | `haas_offline` | 端末内 ONNX / **APIキー不要**（モデル約685MBを初回DL） | **動作確認済み**（デフォルト） |
 | **Google Gemini Live** | `gemini_live` | WebSocket / BYOK（Gemini APIキー） | **動作確認済み** |
 | **Deepgram（Nova-3 ja）** | `deepgram` | WebSocket / BYOK（Deepgram APIキー） | **実装済み・単体テスト済み**（実機疎通は要APIキー検証） |
-| **AmiVoice API（日本語特化）** | `amivoice` | WebSocket / BYOK（AmiVoice APPKEY） | **実機未検証（実験的対応・要クレカ登録）** |
-
-> ※ AmiVoice API は WebSocket（WRP）仕様に沿って実装・単体テスト済みですが、クレジットカード未登録のため実機での疎通確認は未実施です。実験的機能としてご利用ください。
+| **AmiVoice API（日本語特化）** | `amivoice` | WebSocket / BYOK（AmiVoice APPKEY） | **動作確認済み**（`/v1/nolog/` 実機検証済み） |
 
 ---
 
@@ -110,7 +108,7 @@ app/src/main/java/com/example/voicefloat/
 ├── HaasModelManager.kt       # HuggingFace レジューム対応モデルダウンローダ
 ├── HaasVoiceprintManager.kt  # オンデバイス声紋フォーカス（マイボイス）
 ├── GeminiLiveAsrClient.kt    # Google Gemini Live クライアントラッパー
-├── AmiVoiceAsrClient.kt      # AmiVoice WebSocket (WRP) クライアント（実験的）
+├── AmiVoiceAsrClient.kt      # AmiVoice WebSocket (WRP) クライアント
 ├── DeepgramAsrClient.kt      # Deepgram Nova-3 WebSocket クライアント
 ├── WhisperAudioProcessor.kt  # ささやき集音モード音声前処理
 ├── VoiceFloatImeService.kt   # IME 本体（UI・操作・3層パイプライン・メモリ解放）
@@ -135,8 +133,8 @@ app/src/main/java/com/example/voicefloat/
 
 バグ報告・改善提案・Pull Request を歓迎します。特に以下の領域は着手しやすく、ご協力を募集しています。
 
-1. **AmiVoice API / Deepgram の実機検証・フィードバック**
-   - `AmiVoiceAsrClient.kt`（WRP WebSocket）および `DeepgramAsrClient.kt`（Nova-3 日本語）は単体テスト済みですが、実機＋実 API キーでの長期動作確認やエッジケース検証（タイムアウト・再接続・部分結果の表示精度など）のレポート・修正 PR を募集しています。
+1. **Deepgram の実機検証・AmiVoice 機能拡充のフィードバック**
+   - `DeepgramAsrClient.kt`（Nova-3 日本語）の実機検証レポートや、`AmiVoiceAsrClient.kt` の専門エンジン切替（医療・ビジネス等）など、長期動作確認や改善 PR を募集しています。
 2. **UI / UX デザイン改善**
    - 設定画面およびキーボード画面のレイアウト洗練、ダーク／ライトテーマの視認性向上、Material 3 / Jetpack Compose 化などのデザイン改善を歓迎します。
 3. **対応エンジンの追加・業界別プリセット拡充**

@@ -1029,7 +1029,7 @@ class MainActivity : AppCompatActivity() {
 
         amivoiceConfigPanel.addView(
             TextView(this).apply {
-                text = "※ 実機未検証・実験的対応（要AmiVoice Cloud PlatformのAPPKEY）。16kHz PCM / 汎用会話エンジン（-a-general）で WebSocket リアルタイム認識を行います。発話区間のみの秒単位課金に対応しています。"
+                text = "※ 要 AmiVoice Cloud Platform の APPKEY。16kHz PCM（LSB16K） / 汎用会話エンジン（-a-general）で WebSocket リアルタイム認識を行います。発話区間のみの秒単位課金に対応しています。"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             }
         )
