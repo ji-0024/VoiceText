@@ -147,6 +147,8 @@ object GeminiPostFormatter {
         val lowerModel = cleanModelName(modelName).lowercase()
         return when {
             lowerModel.startsWith("gemini-2.5") -> "thinkingBudget" to 0
+            lowerModel.startsWith("gemini-4") ||
+                lowerModel.startsWith("gemini-3.8") -> "thinkingLevel" to "LOW"
             lowerModel.startsWith("gemini-3") ||
                 lowerModel.startsWith("gemini-helium") ||
                 lowerModel.startsWith("gemini-carbon") ||

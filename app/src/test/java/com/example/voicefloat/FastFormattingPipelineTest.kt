@@ -257,4 +257,81 @@ class FastFormattingPipelineTest {
         assertEquals("最後の三文目", planResult!!.remainingTailRaw)
         assertEquals("二文目の発話です。", planResult!!.trailingContextForTail)
     }
+
+    @Test
+    fun smartBypassSkipsLlmOnlyForAlreadyCleanShortUtterances() {
+        val chatCtx = CollectedTextContext(appTone = AppTone.CHAT)
+        val bizCtx = CollectedTextContext(appTone = AppTone.BUSINESS)
+        val editCtx = CollectedTextContext(selectedText = "明日行きます")
+
+        // Clean short/medium chat utterances bypass LLM (0ms local commit!)
+        assertFalse(
+            LocalTextPreprocessor.needsLlmFormattingAfterPreprocess(
+                preprocessedText = "明日は大丈夫ですか？",
+                rawText = "えーと、明日は大丈夫ですか。",
+                context = chatCtx
+            )
+        )
+        assertFalse(
+            LocalTextPreprocessor.needsLlmFormattingAfterPreprocess(
+                preprocessedText = "それ楽しいよね（笑）",
+                rawText = "それ楽しいよね。かっこわらい",
+                context = chatCtx
+            )
+        )
+
+        // Self-correction, lists, business email, long text, and edit mode MUST still invoke Gemini
+        assertTrue(
+            LocalTextPreprocessor.needsLlmFormattingAfterPreprocess(
+                preprocessedText = "明日の14時、いや15時に行きます",
+                rawText = "明日の14時、あ、いや15時に行きます",
+                context = chatCtx
+            )
+        )
+        assertTrue(
+            LocalTextPreprocessor.needsLlmFormattingAfterPreprocess(
+                preprocessedText = "1つ目は資料、2つ目は日程です。",
+                rawText = "1つ目は資料、2つ目は日程です。",
+                context = chatCtx
+            )
+        )
+        assertTrue(
+            LocalTextPreprocessor.needsLlmFormattingAfterPreprocess(
+                preprocessedText = "了解しました。",
+                rawText = "了解しました。",
+                context = bizCtx
+            )
+        )
+        assertTrue(
+            LocalTextPreprocessor.needsLlmFormattingAfterPreprocess(
+                preprocessedText = "もっと丁寧に",
+                rawText = "もっと丁寧に",
+                context = editCtx
+            )
+        )
+        // Cleanly punctuated medium-long chat utterance (<=90 chars, no unpunctuated run >40) bypasses LLM!
+        assertFalse(
+            LocalTextPreprocessor.needsLlmFormattingAfterPreprocess(
+                preprocessedText = "明日の会議の資料について確認したいのですが、午前中に共有していただけますでしょうか？",
+                rawText = "明日の会議の資料について確認したいのですが、午前中に共有していただけますでしょうか？",
+                context = chatCtx
+            )
+        )
+        // Unpunctuated wall of text (>35 chars without punctuation) MUST still invoke Gemini
+        assertTrue(
+            LocalTextPreprocessor.needsLlmFormattingAfterPreprocess(
+                preprocessedText = "明日の会議の資料について確認したいのですが午前中に共有していただけますでしょうかよろしくお願いします",
+                rawText = "明日の会議の資料について確認したいのですが午前中に共有していただけますでしょうかよろしくお願いします",
+                context = chatCtx
+            )
+        )
+        // Very long monologue (>90 chars even with punctuation) MUST still invoke Gemini
+        assertTrue(
+            LocalTextPreprocessor.needsLlmFormattingAfterPreprocess(
+                preprocessedText = "おはようございます。明日の会議の資料について確認したいのですが、午前中に共有していただけますでしょうか？午後は別の打ち合わせがあるため、早めに見られると助かります。よろしくお願いいたします。",
+                rawText = "おはようございます。明日の会議の資料について確認したいのですが、午前中に共有していただけますでしょうか？午後は別の打ち合わせがあるため、早めに見られると助かります。よろしくお願いいたします。",
+                context = chatCtx
+            )
+        )
+    }
 }

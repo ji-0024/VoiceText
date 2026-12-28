@@ -1318,6 +1318,8 @@ class HaasOnnxEngine(
 
     companion object {
         private const val TAG = "HaasOnnxEngine"
+
+        fun isSingletonLoaded(): Boolean = HaasRuntimePool.isLoaded()
         private const val PCM16_INV_SCALE = 1.0f / 32768.0f
         private const val DEFAULT_CONV_RIGHT_PAD = 4
         private const val BATCH_MAX_SINGLE_SEC = 25

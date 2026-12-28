@@ -15,7 +15,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -28,6 +30,7 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -92,7 +95,8 @@ class MainActivity : AppCompatActivity() {
 
     // Online provider API key inputs & options
     private lateinit var apiKeyInput: EditText
-    private lateinit var liveModelInput: EditText
+    private lateinit var liveModelSpinner: Spinner
+    private var isUpdatingLiveModelSpinner: Boolean = false
     private lateinit var amivoiceApiKeyInput: EditText
     private lateinit var amivoiceNoLogSwitch: SwitchCompat
     private lateinit var deepgramApiKeyInput: EditText
@@ -123,14 +127,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var contextBeforeCursorSwitch: SwitchCompat
     private lateinit var autoAppToneSwitch: SwitchCompat
     private lateinit var fixedReplacementsSwitch: SwitchCompat
-    private lateinit var fixedRulesInput: EditText
+    private lateinit var fixedRulesSummaryText: TextView
     private lateinit var haasPostFormatGeminiSwitch: SwitchCompat
     private lateinit var smartModeSwitch: SwitchCompat
     private lateinit var postFormatSwitch: SwitchCompat
     private lateinit var fastStreamingFormatSwitch: SwitchCompat
-    private lateinit var formatModelInput: EditText
+    private lateinit var formatModelSpinner: Spinner
+    private var isUpdatingFormatModelSpinner: Boolean = false
     private lateinit var systemPromptSummaryText: TextView
-    private lateinit var customDictInput: EditText
 
     // On-device My Voice enrollment capture state
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -185,6 +189,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        com.example.voicefloat.format.KanjiReadingMatcher.initAsync(this)
         prefs = Prefs(this)
 
         // Keep status bar icons white on top of the solid dark header bar
@@ -306,7 +311,16 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        container.addView(recopyButton, matchWrapParams(bottomMarginDp = 12))
+        container.addView(recopyButton, matchWrapParams(bottomMarginDp = 8))
+
+        // 1-tap quick dictionary registration right at the top (zero scrolling from keyboard ⚙!)
+        container.addView(
+            Button(this).apply {
+                text = "＋ 誤変換をすぐ辞書登録（直前の認識文から引用可）"
+                setOnClickListener { showAddSingleRuleDialog() }
+            },
+            matchWrapParams(bottomMarginDp = 12)
+        )
 
         // Voice Keyboard setup buttons
         container.addView(
@@ -615,10 +629,10 @@ class MainActivity : AppCompatActivity() {
         // Layer 3: Offline Fixed Replacement Rules & SAF Import/Export Card
         // =====================================================================
         val fixedRulesCard = makeSectionCard()
-        fixedRulesCard.addView(makeSectionHeader("固定置換ルール（オフライン対応・0ms）"))
+        fixedRulesCard.addView(makeSectionHeader("ユーザー辞書・置換ルール（オフライン対応・0ms）"))
 
         fixedReplacementsSwitch = SwitchCompat(this).apply {
-            text = "固定置換ルールを使う（オフライン対応）"
+            text = "ユーザー辞書（置換ルール）を使う"
             isChecked = prefs.enableFixedReplacements
             setPadding(0, dpToPx(2), 0, dpToPx(6))
             setOnCheckedChangeListener { _, isChecked ->
@@ -627,39 +641,20 @@ class MainActivity : AppCompatActivity() {
         }
         fixedRulesCard.addView(fixedReplacementsSwitch, matchWrapParams(bottomMarginDp = 6))
 
-        fixedRulesCard.addView(makeLabel("固定置換ルール（1行1件: 誤表記=>正表記 / → や ＝＞ も可）"))
+        fixedRulesSummaryText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(Color.parseColor("#546E7A"))
+        }
+        fixedRulesCard.addView(fixedRulesSummaryText, matchWrapParams(bottomMarginDp = 8))
 
-        // Quick-add row: 2-field dialog (no need to type "=>") + 1-tap "=>" insert button
-        val quickRuleRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        val addSingleRuleBtn = Button(this).apply {
-            text = "＋ ルールを追加"
-            setOnClickListener { showAddSingleRuleDialog() }
-        }
-        val insertArrowBtn = Button(this).apply {
-            text = "「=>」を挿入"
-            setOnClickListener { insertArrowIntoFixedRules() }
-        }
-        quickRuleRow.addView(
-            addSingleRuleBtn,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f).apply {
-                marginEnd = dpToPx(6)
-            }
+        fixedRulesCard.addView(
+            Button(this).apply {
+                text = "📋 一覧で編集・削除・追加（別窓）"
+                setOnClickListener { showRulesListDialog() }
+            },
+            matchWrapParams(bottomMarginDp = 8)
         )
-        quickRuleRow.addView(
-            insertArrowBtn,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f)
-        )
-        fixedRulesCard.addView(quickRuleRow, matchWrapParams(bottomMarginDp = 6))
-
-        fixedRulesInput = createScrollableMultilineEditText(
-            hintText = "例:\nぎじろく=>議事録\nえーぴーあい=>API\n（※欄内を上下にスワイプしてスクロールできます）",
-            initialText = prefs.fixedReplacementRules,
-            minLineCount = 5,
-            maxLineCount = 9
-        )
-        fixedRulesCard.addView(fixedRulesInput, matchWrapParams(bottomMarginDp = 8))
+        updateFixedRulesSummary()
 
         val ioButtonRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -966,13 +961,38 @@ class MainActivity : AppCompatActivity() {
         }
         geminiConfigPanel.addView(apiKeyInput, matchWrapParams(bottomMarginDp = 10))
 
-        geminiConfigPanel.addView(makeLabel("Gemini Live 文字起こしモデル名"))
-        liveModelInput = EditText(this).apply {
-            hint = Prefs.DEFAULT_LIVE_MODEL_NAME
-            inputType = InputType.TYPE_CLASS_TEXT
-            setText(prefs.liveModelName)
+        geminiConfigPanel.addView(makeLabel("Gemini Live 文字起こしモデル"))
+        val liveModelAdapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_item,
+            LIVE_MODEL_PRESETS.map { it.second }
+        ).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
-        geminiConfigPanel.addView(liveModelInput, matchWrapParams(bottomMarginDp = 8))
+        liveModelSpinner = Spinner(this).apply {
+            adapter = liveModelAdapter
+        }
+        syncLiveModelUiFromPrefs()
+        liveModelSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: AdapterView<*>?,
+                view: View?,
+                position: Int,
+                id: Long
+            ) {
+                if (isUpdatingLiveModelSpinner) return
+                val preset = LIVE_MODEL_PRESETS.getOrNull(position) ?: return
+                prefs.liveModelName = preset.first
+                Toast.makeText(
+                    this@MainActivity,
+                    "文字起こしモデル: ${preset.second}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        geminiConfigPanel.addView(liveModelSpinner, matchWrapParams(bottomMarginDp = 8))
 
         smartModeSwitch = SwitchCompat(this).apply {
             text = "スマート文字起こし（Gemini Live の自動句読点・フィラー除去）"
@@ -1039,9 +1059,9 @@ class MainActivity : AppCompatActivity() {
         container.addView(engineCard, matchWrapParams(bottomMarginDp = 16))
 
         // =====================================================================
-        // Layer 2 Post-Formatting & Common Dictionary Settings
+        // Layer 2 Post-Formatting (Gemini)
         // =====================================================================
-        container.addView(makeSectionHeader("第2層 AI整文・カスタム辞書（共通設定）"))
+        container.addView(makeSectionHeader("第2層 AI整文（Gemini・共通設定）"))
 
         postFormatSwitch = SwitchCompat(this).apply {
             text = "Gemini 高精度整文（デフォルトOFF・速度重視／要Geminiキー）"
@@ -1071,30 +1091,39 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
-        // Post-format model & prompt
-        container.addView(makeLabel("整文用モデル名（後処理ON時のみ使用）"))
-        formatModelInput = EditText(this).apply {
-            hint = Prefs.DEFAULT_FORMAT_MODEL_NAME
-            inputType = InputType.TYPE_CLASS_TEXT
-            setText(prefs.formatModelName)
+        // Post-format model dropdown selector (zero English typing required)
+        container.addView(makeLabel("整文用モデル（後処理ON時のみ使用）"))
+        val formatModelAdapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_item,
+            FORMAT_MODEL_PRESETS.map { it.second }
+        ).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
-        container.addView(formatModelInput, matchWrapParams(bottomMarginDp = 6))
+        formatModelSpinner = Spinner(this).apply {
+            adapter = formatModelAdapter
+        }
+        syncFormatModelUiFromPrefs()
+        formatModelSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: AdapterView<*>?,
+                view: View?,
+                position: Int,
+                id: Long
+            ) {
+                if (isUpdatingFormatModelSpinner) return
+                val preset = FORMAT_MODEL_PRESETS.getOrNull(position) ?: return
+                prefs.formatModelName = preset.first
+                Toast.makeText(
+                    this@MainActivity,
+                    "整文モデル: ${preset.second}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
 
-        container.addView(
-            Button(this).apply {
-                text = "⚡ 高速推奨モデル（${Prefs.DEFAULT_FORMAT_MODEL_NAME}）に戻す"
-                setOnClickListener {
-                    formatModelInput.setText(Prefs.DEFAULT_FORMAT_MODEL_NAME)
-                    prefs.formatModelName = Prefs.DEFAULT_FORMAT_MODEL_NAME
-                    Toast.makeText(
-                        this@MainActivity,
-                        "整文モデルを ${Prefs.DEFAULT_FORMAT_MODEL_NAME} に設定しました",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            },
-            matchWrapParams(bottomMarginDp = 12)
-        )
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        container.addView(formatModelSpinner, matchWrapParams(bottomMarginDp = 12))
 
         container.addView(makeLabel("整文プロンプト"))
         systemPromptSummaryText = TextView(this).apply {
@@ -1112,18 +1141,8 @@ class MainActivity : AppCompatActivity() {
                     showSystemPromptEditorDialog()
                 }
             },
-            matchWrapParams(bottomMarginDp = 12)
+            matchWrapParams(bottomMarginDp = 16)
         )
-
-        // Custom dictionary
-        container.addView(makeLabel("カスタム辞書（改行区切り・最大1,000語）"))
-        customDictInput = createScrollableMultilineEditText(
-            hintText = "固有名詞や専門用語を1行に1つ入力\n例:\nVoiceText\n山田\n田中",
-            initialText = prefs.customDict,
-            minLineCount = 4,
-            maxLineCount = 8
-        )
-        container.addView(customDictInput, matchWrapParams(bottomMarginDp = 16))
 
         // Save button
         container.addView(
@@ -1181,10 +1200,21 @@ class MainActivity : AppCompatActivity() {
         smartModeSwitch.isChecked = prefs.enableSmartMode
         postFormatSwitch.isChecked = prefs.enablePostFormat
         fastStreamingFormatSwitch.isChecked = prefs.enableFastStreamingFormat
+        syncLiveModelUiFromPrefs()
+        syncFormatModelUiFromPrefs()
         updateSystemPromptSummary()
+        updateFixedRulesSummary()
         updateHaasModelUi()
         updateMyVoiceUi()
         updateStatusSummary()
+        // Opening the app immediately warms Haas ONNX + dictionaries into RAM for instant IME switching
+        VoiceFloatApplication.prewarmProcess(this) {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    updateStatusSummary()
+                }
+            }
+        }
     }
 
     private fun updateProviderPanelsVisibility(provider: AsrProvider) {
@@ -1360,7 +1390,9 @@ class MainActivity : AppCompatActivity() {
             ?: prefs.detectedRamProfile.defaultIdleReleaseSec
 
         prefs.geminiApiKey = apiKeyInput.text.toString()
-        prefs.liveModelName = liveModelInput.text.toString()
+        LIVE_MODEL_PRESETS.getOrNull(liveModelSpinner.selectedItemPosition)?.let {
+            prefs.liveModelName = it.first
+        }
         prefs.amivoiceApiKey = amivoiceApiKeyInput.text.toString()
         prefs.amivoiceNoLog = amivoiceNoLogSwitch.isChecked
         prefs.deepgramApiKey = deepgramApiKeyInput.text.toString()
@@ -1391,20 +1423,46 @@ class MainActivity : AppCompatActivity() {
         prefs.enableContextBeforeCursor = contextBeforeCursorSwitch.isChecked
         prefs.enableAutoAppTone = autoAppToneSwitch.isChecked
         prefs.enableFixedReplacements = fixedReplacementsSwitch.isChecked
-        prefs.fixedReplacementRules = fixedRulesInput.text.toString()
         prefs.enableSmartMode = smartModeSwitch.isChecked
         prefs.enablePostFormat = postFormatSwitch.isChecked
         prefs.enableFastStreamingFormat = fastStreamingFormatSwitch.isChecked
-        prefs.formatModelName = formatModelInput.text.toString()
-        prefs.customDict = customDictInput.text.toString()
+        FORMAT_MODEL_PRESETS.getOrNull(formatModelSpinner.selectedItemPosition)?.let {
+            prefs.formatModelName = it.first
+        }
 
         haasThreadsInput.setText(prefs.haasNumThreads.toString())
         haasIdleReleaseInput.setText(prefs.haasIdleReleaseSec.toString())
         apiKeyInput.setText(prefs.geminiApiKey)
-        liveModelInput.setText(prefs.liveModelName)
+        syncLiveModelUiFromPrefs()
         amivoiceApiKeyInput.setText(prefs.amivoiceApiKey)
         deepgramApiKeyInput.setText(prefs.deepgramApiKey)
-        formatModelInput.setText(prefs.formatModelName)
+        syncFormatModelUiFromPrefs()
+    }
+
+    private fun syncLiveModelUiFromPrefs() {
+        val current = prefs.liveModelName.trim()
+        val presetIdx = LIVE_MODEL_PRESETS.indexOfFirst {
+            it.first.equals(current, ignoreCase = true)
+        }
+        val targetIdx = if (presetIdx >= 0) presetIdx else 0
+        isUpdatingLiveModelSpinner = true
+        if (liveModelSpinner.selectedItemPosition != targetIdx) {
+            liveModelSpinner.setSelection(targetIdx, false)
+        }
+        isUpdatingLiveModelSpinner = false
+    }
+
+    private fun syncFormatModelUiFromPrefs() {
+        val current = prefs.formatModelName.trim()
+        val presetIdx = FORMAT_MODEL_PRESETS.indexOfFirst {
+            it.first.equals(current, ignoreCase = true)
+        }
+        val targetIdx = if (presetIdx >= 0) presetIdx else 0
+        isUpdatingFormatModelSpinner = true
+        if (formatModelSpinner.selectedItemPosition != targetIdx) {
+            formatModelSpinner.setSelection(targetIdx, false)
+        }
+        isUpdatingFormatModelSpinner = false
     }
 
     private fun applyWhisperBoostSelectionToUi(level: Int) {
@@ -1712,59 +1770,319 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
-    private fun showAddSingleRuleDialog() {
+    private fun updateFixedRulesSummary() {
+        val count = LocalTextFormatter.parseRules(prefs.fixedReplacementRules).size
+        fixedRulesSummaryText.text = if (count == 0) {
+            "現在 0 件登録（オフライン0ms置換とAI整文の両方に自動反映）"
+        } else {
+            "現在 ${count} 件登録済み（オフライン0ms置換とAI整文の両方に自動反映）"
+        }
+    }
+
+    private fun showAddSingleRuleDialog(
+        prefillFrom: String = "",
+        prefillTo: String = "",
+        originalKeyToReplace: String? = null,
+        onSaved: (() -> Unit)? = null
+    ) {
         val dialogLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dpToPx(20), dpToPx(12), dpToPx(20), dpToPx(4))
         }
         val fromInput = EditText(this).apply {
-            hint = "例: ぎじろく / えーぴーあい"
+            hint = "例: ぎじろく、記事録（複数可）"
             inputType = InputType.TYPE_CLASS_TEXT
             isSingleLine = true
+            setText(prefillFrom)
         }
         val toInput = EditText(this).apply {
-            hint = "例: 議事録 / API"
+            hint = "例: 議事録 / 山川商事"
             inputType = InputType.TYPE_CLASS_TEXT
             isSingleLine = true
+            setText(prefillTo)
         }
-        dialogLayout.addView(makeLabel("変換前（誤認識される文字・読み）"))
-        dialogLayout.addView(fromInput, matchWrapParams(bottomMarginDp = 10))
-        dialogLayout.addView(makeLabel("変換後（正しく入れたい文字）"))
-        dialogLayout.addView(toInput, matchWrapParams(bottomMarginDp = 4))
 
+        val lastRaw = prefs.lastTranscript.replace(Regex("\\s+"), " ").trim()
+        if (lastRaw.isNotEmpty() && originalKeyToReplace == null) {
+            val preview = lastRaw.take(20)
+            dialogLayout.addView(
+                Button(this).apply {
+                    text = "直前の認識文を入れる（「$preview…」）"
+                    setOnClickListener {
+                        fromInput.setText(lastRaw.trimEnd('。', '？', '！'))
+                        fromInput.setSelection(fromInput.text.length)
+                    }
+                },
+                matchWrapParams(bottomMarginDp = 8)
+            )
+        }
+
+        dialogLayout.addView(makeLabel("変換前（読み・誤認識の漢字・「、」で複数可）"))
+        dialogLayout.addView(fromInput, matchWrapParams(bottomMarginDp = 8))
+        dialogLayout.addView(makeLabel("変換後（正しく入れたい文字）"))
+        dialogLayout.addView(toInput, matchWrapParams(bottomMarginDp = 6))
+        dialogLayout.addView(
+            TextView(this).apply {
+                text = "※ ひらがな読みで登録すると、同音の漢字誤変換や時刻表記も0msオフラインで自動修正されます。"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextColor(Color.parseColor("#546E7A"))
+            }
+        )
+
+        val title = if (originalKeyToReplace != null) "置換ルールを編集" else "誤変換を辞書登録"
         AlertDialog.Builder(this)
-            .setTitle("置換ルールを追加")
+            .setTitle(title)
             .setView(dialogLayout)
-            .setPositiveButton("追加") { _, _ ->
-                val from = fromInput.text.toString().trim()
-                val to = toInput.text.toString().trim()
-                if (from.isEmpty()) {
+            .setPositiveButton(if (originalKeyToReplace != null) "更新" else "登録") { _, _ ->
+                val pairs = LocalTextFormatter.expandMultiSourceRules(
+                    sourcesRaw = fromInput.text.toString(),
+                    target = toInput.text.toString()
+                )
+                if (pairs.isEmpty()) {
                     Toast.makeText(this, "変換前の文字を入力してください", Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
-                val newRuleLine = "$from=>$to"
-                val (merged, _) = LocalTextFormatter.mergeRules(
-                    existingRaw = fixedRulesInput.text.toString(),
-                    incomingRaw = newRuleLine
-                )
-                fixedRulesInput.setText(merged)
-                fixedRulesInput.setSelection(merged.length)
-                prefs.fixedReplacementRules = merged
-                Toast.makeText(this, "追加しました: $from => $to", Toast.LENGTH_SHORT).show()
+                val existingMap = LocalTextFormatter.parseRules(prefs.fixedReplacementRules)
+                if (originalKeyToReplace != null) {
+                    existingMap.remove(originalKeyToReplace)
+                }
+                for ((from, to) in pairs) {
+                    existingMap[from] = to
+                }
+                val updated = LocalTextFormatter.formatRulesCanonical(existingMap)
+                prefs.fixedReplacementRules = updated
+                updateFixedRulesSummary()
+                val summary = if (pairs.size == 1) {
+                    "${pairs[0].first} → ${pairs[0].second}"
+                } else {
+                    "${pairs.size}件まとめて → ${pairs[0].second}"
+                }
+                Toast.makeText(this, "登録しました: $summary", Toast.LENGTH_SHORT).show()
+                onSaved?.invoke()
             }
             .setNegativeButton("キャンセル", null)
             .show()
     }
 
-    private fun insertArrowIntoFixedRules() {
-        fixedRulesInput.requestFocus()
-        val editable = fixedRulesInput.text ?: return
-        val start = fixedRulesInput.selectionStart.coerceIn(0, editable.length)
-        val end = fixedRulesInput.selectionEnd.coerceIn(0, editable.length)
-        val lo = minOf(start, end)
-        val hi = maxOf(start, end)
-        editable.replace(lo, hi, "=>")
-        fixedRulesInput.setSelection(lo + 2)
+    private fun showRulesListDialog() {
+        val dialogLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpToPx(16), dpToPx(10), dpToPx(16), dpToPx(4))
+        }
+
+        val searchInput = EditText(this).apply {
+            hint = "🔍 検索（読み・変換後の文字で絞り込み）"
+            inputType = InputType.TYPE_CLASS_TEXT
+            isSingleLine = true
+        }
+        dialogLayout.addView(searchInput, matchWrapParams(bottomMarginDp = 6))
+
+        val countText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor("#546E7A"))
+        }
+        dialogLayout.addView(countText, matchWrapParams(bottomMarginDp = 6))
+
+        val emptyText = TextView(this).apply {
+            text = "該当するルールはありません。「＋ 新規登録」から追加できます。"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.parseColor("#78909C"))
+            setPadding(dpToPx(4), dpToPx(16), dpToPx(4), dpToPx(16))
+        }
+
+        var filteredEntries = emptyList<Map.Entry<String, String>>()
+        val adapter = ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, ArrayList())
+        val listView = ListView(this).apply {
+            this.adapter = adapter
+            emptyView = emptyText
+        }
+
+        val maxListHeightPx = (resources.displayMetrics.heightPixels * 0.45f)
+            .toInt()
+            .coerceIn(dpToPx(220), dpToPx(420))
+        dialogLayout.addView(
+            listView,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxListHeightPx)
+        )
+        dialogLayout.addView(emptyText, matchWrapParams(bottomMarginDp = 0))
+
+        fun refreshList() {
+            val allEntries = LocalTextFormatter.parseRules(prefs.fixedReplacementRules)
+                .entries
+                .toList()
+                .asReversed() // Show recently added rules at the top
+            val query = searchInput.text.toString().trim()
+            val normQuery = com.example.voicefloat.format.KanjiReadingMatcher
+                .toHiragana(query)
+                .lowercase(Locale.ROOT)
+            filteredEntries = if (normQuery.isEmpty()) {
+                allEntries
+            } else {
+                allEntries.filter { (k, v) ->
+                    val normK = com.example.voicefloat.format.KanjiReadingMatcher
+                        .toHiragana(k)
+                        .lowercase(Locale.ROOT)
+                    val normV = com.example.voicefloat.format.KanjiReadingMatcher
+                        .toHiragana(v)
+                        .lowercase(Locale.ROOT)
+                    normK.contains(normQuery) || normV.contains(normQuery)
+                }
+            }
+            adapter.clear()
+            adapter.addAll(filteredEntries.map { (k, v) -> "$k  →  $v" })
+            adapter.notifyDataSetChanged()
+            countText.text = if (query.isEmpty()) {
+                "登録済み ${allEntries.size} 件（新しい順・タップで編集/削除）"
+            } else {
+                "絞り込み結果 ${filteredEntries.size} / ${allEntries.size} 件（ひらがな/カタカナ区別なし）"
+            }
+            emptyText.visibility = if (filteredEntries.isEmpty()) View.VISIBLE else View.GONE
+            listView.visibility = if (filteredEntries.isEmpty()) View.GONE else View.VISIBLE
+        }
+
+        searchInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                refreshList()
+            }
+        })
+
+        listView.setOnItemClickListener { _, _, position, _ ->
+            val selected = filteredEntries.getOrNull(position) ?: return@setOnItemClickListener
+            val snapshotMap = LocalTextFormatter.parseRules(prefs.fixedReplacementRules)
+            val sameTargetKeys = snapshotMap.entries
+                .filter { it.value == selected.value }
+                .map { it.key }
+            val actions = if (sameTargetKeys.size > 1) {
+                arrayOf(
+                    "編集する",
+                    "この1件だけ削除（${selected.key} → ${selected.value}）",
+                    "「${selected.value}」のルールをすべて削除（計${sameTargetKeys.size}件）"
+                )
+            } else {
+                arrayOf("編集する", "削除する")
+            }
+            AlertDialog.Builder(this)
+                .setTitle("${selected.key} → ${selected.value}")
+                .setItems(actions) { _, actionIdx ->
+                    when (actionIdx) {
+                        0 -> {
+                            showAddSingleRuleDialog(
+                                prefillFrom = selected.key,
+                                prefillTo = selected.value,
+                                originalKeyToReplace = selected.key,
+                                onSaved = { refreshList() }
+                            )
+                        }
+                        1 -> {
+                            val currentMap = LocalTextFormatter.parseRules(prefs.fixedReplacementRules)
+                            currentMap.remove(selected.key)
+                            val updated = LocalTextFormatter.formatRulesCanonical(currentMap)
+                            prefs.fixedReplacementRules = updated
+                            updateFixedRulesSummary()
+                            refreshList()
+                            Toast.makeText(this, "削除しました: ${selected.key}", Toast.LENGTH_SHORT).show()
+                        }
+                        2 -> {
+                            val currentMap = LocalTextFormatter.parseRules(prefs.fixedReplacementRules)
+                            var removed = 0
+                            for (k in sameTargetKeys) {
+                                if (currentMap.remove(k) != null) removed++
+                            }
+                            val updated = LocalTextFormatter.formatRulesCanonical(currentMap)
+                            prefs.fixedReplacementRules = updated
+                            updateFixedRulesSummary()
+                            refreshList()
+                            Toast.makeText(
+                                this,
+                                "「${selected.value}」のルールを${removed}件すべて削除しました",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
+                .setNegativeButton("キャンセル", null)
+                .show()
+        }
+
+        refreshList()
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("ユーザー辞書・置換ルール一覧")
+            .setView(dialogLayout)
+            .setPositiveButton("＋ 新規登録", null)
+            .setNeutralButton("🧪 変換テスト", null)
+            .setNegativeButton("閉じる", null)
+            .create()
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+                showAddSingleRuleDialog(onSaved = { refreshList() })
+            }
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+                showRuleConversionTestDialog()
+            }
+        }
+        dialog.show()
+    }
+
+    private fun showRuleConversionTestDialog() {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpToPx(20), dpToPx(12), dpToPx(20), dpToPx(8))
+        }
+        val testInput = EditText(this).apply {
+            hint = "テストしたい文字を入力（例: iadl / 10時30分 / 公開）"
+            inputType = InputType.TYPE_CLASS_TEXT
+            isSingleLine = false
+            maxLines = 3
+        }
+        val resultPreview = TextView(this).apply {
+            text = "変換結果: （上に入力するとリアルタイムで結果が出ます）"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#00695C"))
+            setPadding(dpToPx(4), dpToPx(10), dpToPx(4), dpToPx(6))
+        }
+        val statusNote = TextView(this).apply {
+            text = if (prefs.enableFixedReplacements) {
+                "固定置換ルール: ON（現在の登録ルールで即時判定）"
+            } else {
+                "※ 現在「固定置換ルールを使う」がOFFになっています"
+            }
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor("#546E7A"))
+        }
+
+        testInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                val input = s?.toString().orEmpty()
+                if (input.isEmpty()) {
+                    resultPreview.text = "変換結果: （上に入力するとリアルタイムで結果が出ます）"
+                } else {
+                    val converted = LocalTextFormatter.applyFixedReplacements(
+                        input,
+                        prefs.effectiveFixedReplacementRules
+                    )
+                    val tag = if (converted != input) "【変換あり】" else "（変化なし）"
+                    resultPreview.text = "変換結果 $tag:\n$converted"
+                }
+            }
+        })
+
+        layout.addView(makeLabel("認識結果のシミュレーション入力"))
+        layout.addView(testInput, matchWrapParams(bottomMarginDp = 6))
+        layout.addView(resultPreview, matchWrapParams(bottomMarginDp = 4))
+        layout.addView(statusNote, matchWrapParams(bottomMarginDp = 0))
+
+        AlertDialog.Builder(this)
+            .setTitle("🧪 置換ルール 動作テスト")
+            .setView(layout)
+            .setPositiveButton("閉じる", null)
+            .show()
     }
 
     @SuppressLint("ClickableViewAccessibility", "InflateParams")
@@ -1821,13 +2139,13 @@ class MainActivity : AppCompatActivity() {
             .setTitle("業界別プリセットを追記")
             .setItems(labels) { _, which ->
                 val selected = presets.getOrNull(which) ?: return@setItems
-                val current = fixedRulesInput.text.toString()
+                val current = prefs.fixedReplacementRules
                 val (merged, addedCount) = LocalTextFormatter.mergeRules(
                     existingRaw = current,
                     incomingRaw = selected.rulesText
                 )
-                fixedRulesInput.setText(merged)
                 prefs.fixedReplacementRules = merged
+                updateFixedRulesSummary()
                 Toast.makeText(
                     this@MainActivity,
                     "${selected.displayName}プリセット（${addedCount}件）を追記しました",
@@ -1856,11 +2174,11 @@ class MainActivity : AppCompatActivity() {
             .setMessage("読み込んだ ${count}件 のルールを既存のルールに追加（マージ）しますか？ それとも上書きしますか？")
             .setPositiveButton("既存ルールに追加（マージ）") { _, _ ->
                 val (merged, importedCount) = LocalTextFormatter.mergeRules(
-                    existingRaw = fixedRulesInput.text.toString(),
+                    existingRaw = prefs.fixedReplacementRules,
                     incomingRaw = rawContent
                 )
-                fixedRulesInput.setText(merged)
                 prefs.fixedReplacementRules = merged
+                updateFixedRulesSummary()
                 Toast.makeText(
                     this,
                     "${importedCount}件のルールを読み込みました",
@@ -1869,8 +2187,8 @@ class MainActivity : AppCompatActivity() {
             }
             .setNeutralButton("上書き") { _, _ ->
                 val (normalized, importedCount) = LocalTextFormatter.normalizeImportedRules(rawContent)
-                fixedRulesInput.setText(normalized)
                 prefs.fixedReplacementRules = normalized
+                updateFixedRulesSummary()
                 Toast.makeText(
                     this,
                     "${importedCount}件のルールで上書きしました",
@@ -1939,7 +2257,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleExportRulesToUri(uri: Uri) {
-        val textToSave = fixedRulesInput.text.toString()
+        val textToSave = prefs.fixedReplacementRules
         try {
             contentResolver.openOutputStream(uri, "wt")?.use { out ->
                 out.write(textToSave.toByteArray(Charsets.UTF_8))
@@ -1971,8 +2289,17 @@ class MainActivity : AppCompatActivity() {
         val micGranted = hasAudioPermission()
         val mic = if (micGranted) "OK" else "未許可"
         val provider = prefs.asrProvider
+        val memoryBadge = if (provider == AsrProvider.HAAS_OFFLINE && HaasModelManager.isModelReady(this)) {
+            if (HaasOnnxEngine.isSingletonLoaded()) {
+                " / メモリ[⚡常駐済み]"
+            } else {
+                " / メモリ[⏳事前読込中…]"
+            }
+        } else {
+            ""
+        }
         statusText.text =
-            "状態: エンジン[${provider.displayName}] / キーボード[$imeStatus] / マイク[$mic]（PayPay安全）"
+            "状態: エンジン[${provider.displayName}]$memoryBadge / キーボード[$imeStatus] / マイク[$mic]（PayPay安全）"
 
         micPermButton.visibility = if (micGranted) View.GONE else View.VISIBLE
 
@@ -2075,5 +2402,25 @@ class MainActivity : AppCompatActivity() {
         private const val DEFAULT_RULES_EXPORT_FILENAME = "voicetext_rules.txt"
         private const val MAX_IMPORT_FILE_BYTES = 2 * 1024 * 1024
         private const val MAX_ENROLL_CAPTURE_SEC = 20.0
+
+        private val LIVE_MODEL_PRESETS: List<Pair<String, String>> = listOf(
+            "gemini-3.5-transcribe-live" to "Gemini 3.5 Transcribe Live（標準・推奨）",
+            "gemini-transcribe-live-1" to "Gemini Transcribe Live 1（互換）",
+            "gemini-3.8-live" to "Gemini 3.8 Live（最新マルチモーダル）",
+            "gemini-3.1-flash-live-preview" to "Gemini 3.1 Flash Live（軽量プレビュー）"
+        )
+
+        private val FORMAT_MODEL_PRESETS: List<Pair<String, String>> = listOf(
+            "gemini-3.5-flash-lite" to "Gemini 3.5 Flash-Lite（最速・低コスト・推奨）",
+            "gemini-3.6-flash" to "Gemini 3.6 Flash（高速・バランス）",
+            "gemini-3.8-flash" to "Gemini 3.8 Flash（高精度 Flash）",
+            "gemini-3.1-flash-lite" to "Gemini 3.1 Flash-Lite（軽量）",
+            "gemini-4-hydrogen" to "Gemini 4 Hydrogen（最新4系・高速）",
+            "gemini-4-argon" to "Gemini 4 Argon（最新4系）",
+            "gemini-4-carbon" to "Gemini 4 Carbon（最新4系・高精度）",
+            "gemini-4-neon" to "Gemini 4 Neon（最新4系・最上位）",
+            "gemini-2.5-flash-lite" to "Gemini 2.5 Flash-Lite（旧世代・軽量）",
+            "gemini-2.5-flash" to "Gemini 2.5 Flash（旧世代・標準）"
+        )
     }
 }

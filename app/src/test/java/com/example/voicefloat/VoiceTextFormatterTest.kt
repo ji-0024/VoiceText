@@ -99,13 +99,60 @@ class VoiceTextFormatterTest {
 
     @Test
     fun convertsShorthandBracketsAndInfersJapaneseQuestionMarksAtZeroLatency() {
-        // Closing-less parentheticals (カッコ笑い -> （笑い）, カッコ田中さん -> （田中さん）)
+        // Closing-less inline reactions (それ楽しいよね。かっこわらい -> それ楽しいよね（笑） with NO line break!)
         assertEquals(
-            "それはウケる（笑い）",
-            VoiceTextFormatter.applyBasicCommands("それはウケるカッコ笑い")
+            "それ楽しいよね（笑）",
+            VoiceTextFormatter.formatReadability(
+                VoiceTextFormatter.applyBasicCommands("それ楽しいよね。かっこわらい"),
+                LineBreakMode.BLANK_LINE
+            )
         )
         assertEquals(
-            "それはウケる（笑い）本当ですか？",
+            "それ楽しいよね（笑）",
+            VoiceTextFormatter.applyBasicCommands("それ楽しいよね。カッコ笑い")
+        )
+        // Regression: words ending in 「す」「き」 (e.g. ありがとうございます) before 括弧汗/かっこなき MUST match!
+        assertEquals(
+            "ありがとうございます（汗）",
+            VoiceTextFormatter.applyBasicCommands("ありがとうございます括弧汗。")
+        )
+        assertEquals(
+            "すみません（汗）",
+            VoiceTextFormatter.applyBasicCommands("すみません、かっこあせ。")
+        )
+        assertEquals(
+            "それは困りましたね（汗）",
+            VoiceTextFormatter.applyBasicCommands("それは困りましたね、かっこアセ。")
+        )
+        assertEquals(
+            "それは困りましたね（汗）",
+            VoiceTextFormatter.applyBasicCommands("それは困りましたね、（アセ）。")
+        )
+        assertEquals(
+            "それ楽しいよね（笑）",
+            VoiceTextFormatter.applyBasicCommands("それ楽しいよね、かっこワライ。")
+        )
+        assertEquals(
+            "嬉しいです（泣）",
+            VoiceTextFormatter.applyBasicCommands("嬉しいですカッコ泣き。")
+        )
+        assertEquals(
+            "嬉しいです（泣）",
+            VoiceTextFormatter.applyBasicCommands("嬉しいです、カッコナキ。")
+        )
+        assertEquals(
+            "悲しかった（泣）",
+            VoiceTextFormatter.applyBasicCommands("悲しかったかっこ亡き。")
+        )
+        assertEquals(
+            "本当ですか？（笑）",
+            VoiceTextFormatter.formatReadability(
+                VoiceTextFormatter.applyBasicCommands("本当ですか？かっこわらい"),
+                LineBreakMode.BLANK_LINE
+            )
+        )
+        assertEquals(
+            "それはウケる（笑）本当ですか？",
             VoiceTextFormatter.applyBasicCommands("それはウケるかっこわらい本当ですか。")
         )
         assertEquals(

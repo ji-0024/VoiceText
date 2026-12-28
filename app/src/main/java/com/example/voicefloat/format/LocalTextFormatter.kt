@@ -106,9 +106,10 @@ object LocalTextFormatter {
     // Break after sentence-ending punctuation (。/？/！) unless:
     // - already followed by a newline (with optional spaces before it)
     // - immediately before a closing bracket (」』）)》】)
+    // - immediately before an inline reaction tag (（笑）/（泣）/（汗）/（爆）/（怒）)
     // - at end of text (followed only by whitespace / closing brackets)
     private val PERIOD_BREAK_REGEX = Regex(
-        "([。？！])(?![ \\t　]*[\\r\\n]|[」』）)》】]|[\\s」』）)》】]*$)[ \\t　]*"
+        "([。？！])(?![ \\t　]*[\\r\\n]|[」』）)》】]|[ \\t　]*（(?:笑|泣|汗|爆|怒)）|[\\s」』）)》】]*$)[ \\t　]*"
     )
 
     // Guard against accidental triple+ blank lines when combining AI bullet/paragraph output with local breaks
@@ -119,6 +120,9 @@ object LocalTextFormatter {
     private var cachedRegex: Regex? = null
     private var cachedMap: Map<String, String> = emptyMap()
     private var cachedMaxKeyLength: Int = 0
+    private var cachedPhoneticIndex: KanjiReadingMatcher.PhoneticIndex = KanjiReadingMatcher.PhoneticIndex.EMPTY
+    private var cachedAsciiTargets: Map<String, String> = emptyMap()
+    private var cachedMaxAsciiTargetLen: Int = 0
 
     /**
      * Backward-compatible alias for the built-in care/welfare terminology preset.
@@ -147,16 +151,177 @@ object LocalTextFormatter {
     }
 
     /**
+     * Pre-compiles and caches the literal regex, phonetic Kanji-reading Trie, and ASCII normalizer
+     * on a background thread so the very first speech commit incurs ~0ms compilation overhead.
+     */
+    fun prewarm(rulesRaw: String) {
+        if (rulesRaw.isBlank()) return
+        getCompiledRules(rulesRaw)
+    }
+
+    /**
      * Applies offline fixed replacements in a single longest-match-first regex pass,
-     * preventing shorter keys from corrupting longer phrases and preventing chained re-replacements.
+     * plus 0ms offline kanji-reading (phonetic) matching on untouched gaps so kana rules
+     * like `やまかわしょうじ=>山川商事` also fix homophone kanji misrecognitions without chaining.
      */
     fun applyFixedReplacements(text: String, rulesRaw: String): String {
         if (text.isEmpty() || rulesRaw.isBlank()) return text
-        val (regex, map, _) = getCompiledRules(rulesRaw)
-        if (regex == null) return text
-        return regex.replace(text) { match ->
-            map[match.value] ?: match.value
+        val compiled = getCompiledRules(rulesRaw)
+        return applyCompiledReplacements(text, compiled)
+    }
+
+    private fun applyCompiledReplacements(text: String, compiled: CompiledRules): String {
+        if (text.isEmpty()) return text
+        if (compiled.regex == null && compiled.phoneticIndex.isEmpty && compiled.asciiTargetMap.isEmpty()) {
+            return text
         }
+        val out = StringBuilder(text.length + 16)
+        applyUnifiedPrefix(
+            text = text,
+            start = 0,
+            emitLimit = text.length,
+            hardEnd = text.length,
+            compiled = compiled,
+            out = out
+        )
+        return out.toString()
+    }
+
+    /**
+     * Single-pass unified longest-match scanner combining:
+     * 1. Exact literal rules (`regex.matchAt`) with short-Katakana compound-word boundary protection
+     * 2. 0ms offline phonetic Kanji/Kana/Number reading matches (`KanjiReadingMatcher`)
+     * 3. Word-boundary-safe ASCII target normalization (`iadl` -> `IADL`, `spo2` -> `SpO2`, etc.)
+     *
+     * At every position, the LONGEST matching span wins regardless of matcher type, so a short
+     * rule like `ライフ=>LIFE` can NEVER chop a longer word like `ライフケア` or `ライフヒストリー`.
+     * Cursor always advances past the matched span so chained re-replacement is impossible.
+     */
+    private fun applyUnifiedPrefix(
+        text: String,
+        start: Int,
+        emitLimit: Int,
+        hardEnd: Int,
+        compiled: CompiledRules,
+        out: StringBuilder
+    ): Int {
+        val regex = compiled.regex
+        val map = compiled.map
+        val phoneticIndex = compiled.phoneticIndex
+        val asciiTargets = compiled.asciiTargetMap
+        val sliceEnd = minOf(hardEnd, text.length)
+        var i = start
+
+        while (i < emitLimit) {
+            var bestEnd = -1
+            var bestReplacement: String? = null
+
+            // Candidate 1: Exact literal match at `i`
+            if (regex != null) {
+                val lit = regex.matchAt(text, i)
+                if (lit != null) {
+                    val litEnd = lit.range.last + 1
+                    if (litEnd <= sliceEnd) {
+                        val matched = lit.value
+                        val blockedByKatakanaWord = isShortKatakanaWord(matched) && (
+                            (i > 0 && isKatakanaChar(text[i - 1])) ||
+                                (litEnd < text.length && isKatakanaChar(text[litEnd]))
+                            )
+                        if (!blockedByKatakanaWord) {
+                            bestEnd = litEnd
+                            bestReplacement = map[matched] ?: matched
+                        }
+                    }
+                }
+            }
+
+            // Candidate 2: Phonetic (Kanji/Kana/Number/Time) reading match at `i`
+            if (!phoneticIndex.isEmpty) {
+                val phon = KanjiReadingMatcher.findBestMatchAt(text, i, sliceEnd, phoneticIndex)
+                if (phon != null && phon.endExclusive > bestEnd) {
+                    bestEnd = phon.endExclusive
+                    bestReplacement = phon.rule.target
+                }
+            }
+
+            // Candidate 3: Word-boundary-safe ASCII target match at `i`
+            if (asciiTargets.isNotEmpty() &&
+                isAsciiOrFullwidthAlnum(text[i]) &&
+                (i == 0 || !isAsciiOrFullwidthAlnum(text[i - 1]))
+            ) {
+                val asciiMatch = findAsciiTargetMatchAt(text, i, sliceEnd, asciiTargets)
+                if (asciiMatch != null && asciiMatch.first > bestEnd) {
+                    bestEnd = asciiMatch.first
+                    bestReplacement = asciiMatch.second
+                }
+            }
+
+            if (bestReplacement != null && bestEnd > i) {
+                out.append(bestReplacement)
+                i = bestEnd
+            } else {
+                out.append(text[i])
+                i++
+            }
+        }
+        return i
+    }
+
+    private fun findAsciiTargetMatchAt(
+        text: String,
+        start: Int,
+        endLimit: Int,
+        asciiTargets: Map<String, String>
+    ): Pair<Int, String>? {
+        val c = text[start]
+        var end = start + 1
+        while (end < endLimit && isAsciiOrFullwidthAlnum(text[end])) {
+            end++
+        }
+        // If the token touches the full text length beyond endLimit, avoid matching partial token
+        if (end < text.length && isAsciiOrFullwidthAlnum(text[end])) return null
+
+        // Check spaced single-letter acronym run (e.g. "i a d l" -> "IADL")
+        if (end - start == 1 && isAsciiOrFullwidthLetter(c)) {
+            var runEnd = end
+            val joined = StringBuilder().append(toHalfwidthLowerChar(c))
+            var letterCount = 1
+            while (runEnd + 1 < endLimit &&
+                (text[runEnd] == ' ' || text[runEnd] == '　') &&
+                isAsciiOrFullwidthLetter(text[runEnd + 1]) &&
+                (runEnd + 2 >= text.length || !isAsciiOrFullwidthAlnum(text[runEnd + 2])) &&
+                letterCount < 8
+            ) {
+                joined.append(toHalfwidthLowerChar(text[runEnd + 1]))
+                runEnd += 2
+                letterCount++
+            }
+            if (letterCount >= 2) {
+                val spacedMatch = asciiTargets[joined.toString()]
+                if (spacedMatch != null) {
+                    return runEnd to spacedMatch
+                }
+            }
+        }
+
+        val lowerBuf = StringBuilder(end - start)
+        for (k in start until end) {
+            lowerBuf.append(toHalfwidthLowerChar(text[k]))
+        }
+        val canonical = asciiTargets[lowerBuf.toString()] ?: return null
+        return end to canonical
+    }
+
+    private fun isKatakanaChar(c: Char): Boolean {
+        return (c in '\u30A1'..'\u30F6') || c == 'ー'
+    }
+
+    private fun isShortKatakanaWord(word: String): Boolean {
+        if (word.isEmpty() || word.length > 4) return false
+        for (c in word) {
+            if (!isKatakanaChar(c)) return false
+        }
+        return true
     }
 
     /**
@@ -172,35 +337,44 @@ object LocalTextFormatter {
         val compiled = if (enableFixedReplacements && fixedReplacementRules.isNotBlank()) {
             getCompiledRules(fixedReplacementRules)
         } else {
-            CompiledRules(null, emptyMap(), 0)
+            CompiledRules(null, emptyMap(), 0, KanjiReadingMatcher.PhoneticIndex.EMPTY, emptyMap(), 0)
         }
         return StreamLayer3Processor(
-            regex = compiled.regex,
-            map = compiled.map,
-            maxKeyLength = compiled.maxKeyLength,
+            compiled = compiled,
             lineBreakMode = lineBreakMode
         )
     }
 
-    private data class CompiledRules(
+    internal data class CompiledRules(
         val regex: Regex?,
         val map: Map<String, String>,
-        val maxKeyLength: Int
-    )
+        val maxKeyLength: Int,
+        val phoneticIndex: KanjiReadingMatcher.PhoneticIndex,
+        val asciiTargetMap: Map<String, String>,
+        val maxAsciiTargetLength: Int
+    ) {
+        val maxHoldLength: Int
+            get() = maxOf(maxKeyLength, phoneticIndex.maxSourceChars, maxAsciiTargetLength * 2)
+    }
 
     private fun getCompiledRules(rulesRaw: String): CompiledRules {
         synchronized(cacheLock) {
             if (cachedSource != rulesRaw) {
                 rebuildCacheLocked(rulesRaw)
             }
-            return CompiledRules(cachedRegex, cachedMap, cachedMaxKeyLength)
+            return CompiledRules(
+                cachedRegex,
+                cachedMap,
+                cachedMaxKeyLength,
+                cachedPhoneticIndex,
+                cachedAsciiTargets,
+                cachedMaxAsciiTargetLen
+            )
         }
     }
 
     class StreamLayer3Processor internal constructor(
-        private val regex: Regex?,
-        private val map: Map<String, String>,
-        private val maxKeyLength: Int,
+        private val compiled: CompiledRules,
         private val lineBreakMode: LineBreakMode
     ) {
         private val replaceBuf = StringBuilder()
@@ -221,8 +395,11 @@ object LocalTextFormatter {
         }
 
         private fun pushThroughFixedReplacer(input: String, final: Boolean): String {
-            val activeRegex = regex
-            if (activeRegex == null || maxKeyLength <= 0) {
+            val activeRegex = compiled.regex
+            val phoneticIndex = compiled.phoneticIndex
+            val asciiTargets = compiled.asciiTargetMap
+            val holdLength = compiled.maxHoldLength
+            if ((activeRegex == null && phoneticIndex.isEmpty && asciiTargets.isEmpty()) || holdLength <= 0) {
                 return input
             }
             if (input.isNotEmpty()) {
@@ -233,31 +410,41 @@ object LocalTextFormatter {
             if (final) {
                 val all = replaceBuf.toString()
                 replaceBuf.setLength(0)
-                return activeRegex.replace(all) { m -> map[m.value] ?: m.value }
+                return applyCompiledReplacements(all, compiled)
             }
 
-            // Any match starting strictly before `safeEmitLimit` is guaranteed not to be
-            // superseded by a longer key extending past the current buffer end.
-            val safeEmitLimit = replaceBuf.length - maxKeyLength
+            // Any literal, phonetic, or ASCII-target match starting strictly before `safeEmitLimit`
+            // is guaranteed not to be superseded by a longer match extending past buffer end.
+            val safeEmitLimit = replaceBuf.length - holdLength
             if (safeEmitLimit <= 0) return ""
 
             val text = replaceBuf.toString()
-            val out = StringBuilder(safeEmitLimit)
-            var cursor = 0
-            while (cursor < safeEmitLimit) {
-                val match = activeRegex.find(text, cursor)
-                if (match == null || match.range.first >= safeEmitLimit) {
-                    out.append(text, cursor, safeEmitLimit)
-                    cursor = safeEmitLimit
+            // Avoid splitting a Katakana compound word or ASCII token at the buffer boundary
+            var effectiveLimit = safeEmitLimit
+            while (effectiveLimit > 0 && effectiveLimit < text.length) {
+                val prev = text[effectiveLimit - 1]
+                val next = text[effectiveLimit]
+                val insideAscii = (isAsciiOrFullwidthAlnum(prev) || prev == ' ' || prev == '　') &&
+                    isAsciiOrFullwidthAlnum(next)
+                val insideKatakana = isKatakanaChar(prev) && isKatakanaChar(next)
+                if (insideAscii || insideKatakana) {
+                    effectiveLimit--
+                } else {
                     break
                 }
-                if (match.range.first > cursor) {
-                    out.append(text, cursor, match.range.first)
-                }
-                out.append(map[match.value] ?: match.value)
-                cursor = match.range.last + 1
             }
-            replaceBuf.delete(0, cursor)
+            if (effectiveLimit <= 0) return ""
+
+            val out = StringBuilder(effectiveLimit + 16)
+            val consumed = applyUnifiedPrefix(
+                text = text,
+                start = 0,
+                emitLimit = effectiveLimit,
+                hardEnd = text.length,
+                compiled = compiled,
+                out = out
+            )
+            replaceBuf.delete(0, consumed)
             return out.toString()
         }
 
@@ -386,6 +573,44 @@ object LocalTextFormatter {
         return formatRulesCanonical(incoming) to incoming.size
     }
 
+    /**
+     * Extracts ONLY explicit arrow-separated replacement lines (`=>`, `＝＞`, `→`) from freeform
+     * text such as `custom_dict`, ignoring plain single-term entries so users who type
+     * `やまかわしょうじ=>山川商事` into the custom dictionary still get 0ms offline replacement!
+     */
+    fun extractArrowRuleLines(rawText: String): String {
+        if (rawText.isBlank()) return ""
+        val lines = rawText.removePrefix("\uFEFF")
+            .lineSequence()
+            .map { it.trim() }
+            .filter { line ->
+                line.isNotEmpty() &&
+                    !line.startsWith("#") &&
+                    (line.contains("=>") || line.contains("＝＞") || line.contains("→"))
+            }
+            .mapNotNull { line ->
+                val pair = parseRuleLine(line) ?: return@mapNotNull null
+                "${pair.first}=>${pair.second}"
+            }
+            .toList()
+        return lines.joinToString("\n")
+    }
+
+    /**
+     * Expands one or more comma/space-separated misrecognized variants (e.g. `"記事録、ぎじろく"`)
+     * mapped to a single target (`"議事録"`) into canonical `誤表記=>正表記` lines.
+     */
+    fun expandMultiSourceRules(sourcesRaw: String, target: String): List<Pair<String, String>> {
+        val cleanTarget = target.trim()
+        if (sourcesRaw.isBlank()) return emptyList()
+        return sourcesRaw
+            .split(Regex("[、,\\n\\r]+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .map { it to cleanTarget }
+    }
+
     private fun rebuildCacheLocked(rulesRaw: String) {
         val map = parseRules(rulesRaw)
         val sortedKeys = map.keys.sortedByDescending { it.length }
@@ -396,6 +621,50 @@ object LocalTextFormatter {
             null
         } else {
             Regex(sortedKeys.joinToString("|") { Regex.escape(it) })
+        }
+        cachedPhoneticIndex = KanjiReadingMatcher.buildIndex(map)
+
+        val asciiTargets = HashMap<String, String>()
+        var maxAsciiLen = 0
+        for (target in map.values) {
+            if (isCanonicalAsciiTarget(target)) {
+                asciiTargets[target.lowercase()] = target
+                if (target.length > maxAsciiLen) maxAsciiLen = target.length
+            }
+        }
+        cachedAsciiTargets = asciiTargets
+        cachedMaxAsciiTargetLen = maxAsciiLen
+    }
+
+    private fun isCanonicalAsciiTarget(value: String): Boolean {
+        if (value.length < 2) return false
+        var hasLetter = false
+        for (c in value) {
+            if (c in 'A'..'Z' || c in 'a'..'z') {
+                hasLetter = true
+            } else if (c !in '0'..'9') {
+                return false
+            }
+        }
+        return hasLetter
+    }
+
+    private fun isAsciiOrFullwidthAlnum(c: Char): Boolean {
+        return (c in 'A'..'Z') || (c in 'a'..'z') || (c in '0'..'9') ||
+            (c in 'Ａ'..'Ｚ') || (c in 'ａ'..'ｚ') || (c in '０'..'９')
+    }
+
+    private fun isAsciiOrFullwidthLetter(c: Char): Boolean {
+        return (c in 'A'..'Z') || (c in 'a'..'z') || (c in 'Ａ'..'Ｚ') || (c in 'ａ'..'ｚ')
+    }
+
+    private fun toHalfwidthLowerChar(c: Char): Char {
+        return when (c) {
+            in 'A'..'Z' -> (c.code + 32).toChar()
+            in 'Ａ'..'Ｚ' -> (c.code - 'Ａ'.code + 'a'.code).toChar()
+            in 'ａ'..'ｚ' -> (c.code - 'ａ'.code + 'a'.code).toChar()
+            in '０'..'９' -> (c.code - '０'.code + '0'.code).toChar()
+            else -> c
         }
     }
 

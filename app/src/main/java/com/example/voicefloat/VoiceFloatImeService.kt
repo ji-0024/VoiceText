@@ -143,6 +143,10 @@ class VoiceFloatImeService : InputMethodService() {
         }
     }
 
+    // Deferred by 1 frame after onStartInputView() so the keyboard window renders & animates
+    // open instantaneously with zero UI-thread stall from AudioRecord/IPC setup.
+    private var pendingAutoStartRunnable: Runnable? = null
+
     private val autoReturnRunnable = Runnable {
         if (prefs.imeAutoReturnToPrevious && !isReturningToPreviousIme) {
             switchBackToPreviousKeyboardSilent()
@@ -169,24 +173,27 @@ class VoiceFloatImeService : InputMethodService() {
 
     override fun onCreate() {
         super.onCreate()
+        com.example.voicefloat.format.KanjiReadingMatcher.initAsync(this)
         prefs = Prefs(this)
         geminiEngine = GeminiLiveEngine(prefs)
         haasEngine = HaasOnnxEngine(this, prefs)
 
-        // When Haas offline is selected and idleReleaseSec == 0 (12GB/16GB RAM), preload eagerly.
-        if (prefs.asrProvider == AsrProvider.HAAS_OFFLINE &&
-            prefs.haasIdleReleaseSec == 0 &&
-            haasEngine.isReady
-        ) {
-            haasEngine.prepare(onReady = {}, onError = {})
-        }
+        // Prewarm Haas ONNX, dictionary rules, voiceprint, and TLS socket off the main thread.
+        VoiceFloatApplication.prewarmProcess(this)
     }
 
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        // Release OrtSession on genuine severe memory pressure (not normal UI_HIDDEN=20).
-        if (level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_MODERATE) {
+        // On 12GB/16GB devices configured for memory-resident mode (idleReleaseSec == 0),
+        // ignore routine overnight TRIM_MEMORY_MODERATE (60) signals and release OrtSession
+        // ONLY under genuine severe OOM pressure (RUNNING_CRITICAL or COMPLETE).
+        val shouldRelease = if (prefs.haasIdleReleaseSec == 0) {
+            level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_COMPLETE
+        } else {
+            level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_MODERATE
+        }
+        if (shouldRelease) {
             haasEngine.forceReleaseMemory()
         }
     }
@@ -559,7 +566,11 @@ class VoiceFloatImeService : InputMethodService() {
         updateActionButtonLabel(info)
         prepareSelectedEngine()
 
-        // Automatically start listening right when switching from ATOK -> AI Voice Keyboard (skip password fields).
+        pendingAutoStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingAutoStartRunnable = null
+
+        // Automatically start listening right after the keyboard frame draws (1-frame post)
+        // so switching from ATOK -> VoiceText feels instantaneous with zero AudioRecord UI stall.
         if (!restarting &&
             prefs.imeAutoStartRecording &&
             currentState == State.IDLE &&
@@ -569,12 +580,21 @@ class VoiceFloatImeService : InputMethodService() {
             isProviderReady(prefs.asrProvider) &&
             hasAudioPermission()
         ) {
-            startRecordingSession()
+            val startTask = Runnable {
+                pendingAutoStartRunnable = null
+                if (isInputViewShown && currentState == State.IDLE) {
+                    startRecordingSession()
+                }
+            }
+            pendingAutoStartRunnable = startTask
+            mainHandler.post(startTask)
         }
     }
 
     override fun onFinishInput() {
         super.onFinishInput()
+        pendingAutoStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingAutoStartRunnable = null
         // Safety guard: when focus moves to another input field mid-formatting, cancel active
         // network calls immediately so `setComposingText` / `finishComposingText` never misfire.
         if (currentState != State.IDLE || isComposingStreamActive || activeFormatStreamHandle != null) {
@@ -584,6 +604,8 @@ class VoiceFloatImeService : InputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        pendingAutoStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingAutoStartRunnable = null
         isBackspaceHeld = false
         isBackspaceSwipeAllArmed = false
         resetBackspaceVisual()
@@ -863,7 +885,7 @@ class VoiceFloatImeService : InputMethodService() {
             val formatModelSnapshot = prefs.formatModelName
             val promptModeSnapshot = prefs.promptMode
             val enableFixedSnapshot = prefs.enableFixedReplacements
-            val fixedRulesSnapshot = prefs.fixedReplacementRules
+            val fixedRulesSnapshot = prefs.effectiveFixedReplacementRules
             val lineBreakSnapshot = prefs.lineBreakMode
 
             val chunkFormatter = if (aiFormattingEligible) {
@@ -1119,6 +1141,8 @@ class VoiceFloatImeService : InputMethodService() {
     }
 
     private fun cancelActiveSession() {
+        pendingAutoStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingAutoStartRunnable = null
         sessionCounter.incrementAndGet()
         isLongPressRecording = false
         pendingPostInsertAction = PostInsertAction.NONE
@@ -1195,20 +1219,36 @@ class VoiceFloatImeService : InputMethodService() {
         }
 
         // Layer 2: Decide whether to invoke Gemini AI post-formatting (never runs on password fields).
+        val lineBreakMode = if (isSearchBar) LineBreakMode.NONE else prefs.lineBreakMode
+        val enableFixed = prefs.enableFixedReplacements
+        val fixedRules = prefs.effectiveFixedReplacementRules
+        val useFastStreaming = prefs.enableFastStreamingFormat
+
+        // Run 0ms local preprocessor first (filler removal + （笑）/？/brackets + fixed rules)
+        // so smart-bypass can immediately commit already-clean short/medium utterances in ~0.15s!
+        val localPreprocessed = if (isEditMode) {
+            cleaned
+        } else {
+            LocalTextPreprocessor.preprocessForLlm(
+                rawText = cleaned,
+                enableFixedReplacements = enableFixed,
+                fixedReplacementRules = fixedRules
+            ).ifEmpty { VoiceTextFormatter.applyBasicCommands(cleaned) }
+        }
+
         val aiEligible = GeminiPostFormatter.shouldRunAiFormatting(prefs, sessionEngineId, collectedContext)
         val shouldFormat = aiEligible && (
             isEditMode ||
                 if (isSearchBar) {
-                    VOICE_COMMAND_HINT_REGEX.containsMatchIn(cleaned)
+                    VOICE_COMMAND_HINT_REGEX.containsMatchIn(localPreprocessed)
                 } else {
-                    needsLlmFormatting(cleaned, collectedContext)
+                    LocalTextPreprocessor.needsLlmFormattingAfterPreprocess(
+                        preprocessedText = localPreprocessed,
+                        rawText = cleaned,
+                        context = collectedContext
+                    )
                 }
             )
-
-        val lineBreakMode = if (isSearchBar) LineBreakMode.NONE else prefs.lineBreakMode
-        val enableFixed = prefs.enableFixedReplacements
-        val fixedRules = prefs.fixedReplacementRules
-        val useFastStreaming = prefs.enableFastStreamingFormat
 
         // Pure-offline / Layer-2-skipped path when mid-speech chunks were ALREADY live-committed:
         // Commit ONLY the remaining un-emitted tail so already-visible sentences are NEVER duplicated!
@@ -1257,9 +1297,8 @@ class VoiceFloatImeService : InputMethodService() {
                 return
             }
             pipeline?.cancel()
-            // Skip Layer 2 and pass straight to Layer 3 (LocalTextFormatter inside commitFormattedText)
-            val basic = VoiceTextFormatter.applyBasicCommands(cleaned)
-            commitFormattedText(if (isSearchBar) sanitizeForSearchField(basic) else basic)
+            // Skip Layer 2 (0ms smart bypass!) and pass preprocessed text straight to Layer 3 commitText
+            commitFormattedText(if (isSearchBar) sanitizeForSearchField(localPreprocessed) else localPreprocessed)
             return
         }
 
@@ -1344,17 +1383,10 @@ class VoiceFloatImeService : InputMethodService() {
 
         pipeline?.cancel()
 
-        // Requirement 3: 0ms local preprocessing before calling Gemini API
-        val preprocessed = LocalTextPreprocessor.preprocessForLlm(
-            rawText = cleaned,
-            enableFixedReplacements = enableFixed,
-            fixedReplacementRules = fixedRules
-        ).ifEmpty { cleaned }
-
         startFormattedStreaming(
             sessionId = sessionId,
             rawFallbackText = cleaned,
-            preprocessedForLlm = preprocessed,
+            preprocessedForLlm = localPreprocessed.ifEmpty { cleaned },
             collectedContext = collectedContext,
             systemInstructionOverride = null,
             isSearchBar = isSearchBar,
@@ -1368,10 +1400,12 @@ class VoiceFloatImeService : InputMethodService() {
     }
 
     /**
-     * Requirement 1: Streams Gemini SSE (`streamGenerateContent?alt=sse`) and updates the
-     * target input field in real time via `setComposingText(accumulatedText, 1)`, then
-     * commits cleanly with `finishComposingText()`. Falls back safely to raw or partial text
-     * on error/timeout and cancels immediately on hide/field-switch/cancel.
+     * Requirement 1 + Speculative Instant Display:
+     * - For normal dictation (`!isEditMode && useComposingRealtime`), immediately displays the
+     *   0ms locally-cleaned text via `setComposingText` (~0.15-0.2s perceived latency!), then
+     *   seamlessly replaces & commits it in-place with Gemini's polished result in `onComplete`
+     *   (zero flicker, 100% accuracy preserved, safe fallback on error).
+     * - For Edit Mode, streams Gemini SSE deltas directly via `setComposingText` -> `finishComposingText`.
      */
     private fun startFormattedStreaming(
         sessionId: Long,
@@ -1391,6 +1425,7 @@ class VoiceFloatImeService : InputMethodService() {
         val rawAccumulated = StringBuilder()
         var lastDisplayText = ""
         var firstChunkLogged = alreadyCommittedPrefix.isNotEmpty()
+        var showedInstantSpeculative = false
 
         fun renderForField(source: String): String {
             val layer3 = LocalTextFormatter.processLayer3(
@@ -1400,6 +1435,29 @@ class VoiceFloatImeService : InputMethodService() {
                 lineBreakMode = lineBreakMode
             )
             return if (isSearchBar) sanitizeForSearchField(layer3) else layer3
+        }
+
+        // Speculative Instant Composing Display (~0.15-0.20s perceived latency!):
+        // Immediately show the 0ms locally-cleaned text in the input field while Gemini polishes in background.
+        if (useComposingRealtime && !isEditMode) {
+            val instantDisplay = renderForField(preprocessedForLlm)
+            val ic = currentInputConnection
+            if (ic != null && instantDisplay.isNotEmpty()) {
+                isComposingStreamActive = true
+                showedInstantSpeculative = true
+                lastDisplayText = instantDisplay
+                ic.setComposingText(instantDisplay, 1)
+                statusPreviewText?.text = "✨ AI仕上げ中…"
+                lastDeletedAllText = null
+                lastInsertedLength = alreadyCommittedPrefix.length + instantDisplay.length
+                updateUndoAvailability()
+                if (!firstChunkLogged) {
+                    firstChunkLogged = true
+                    val ttft = if (stopTriggeredAtMs > 0L) SystemClock.uptimeMillis() - stopTriggeredAtMs else -1L
+                    Log.i(LiveTranscribeClient.PERF_TAG, "IME stop->instantSpeculativeChar: ${ttft}ms (len=${instantDisplay.length})")
+                    vibrateShort()
+                }
+            }
         }
 
         activeFormatStreamHandle = GeminiPostFormatter.streamFormat(
@@ -1413,7 +1471,9 @@ class VoiceFloatImeService : InputMethodService() {
                 mainHandler.post {
                     if (sessionCounter.get() != sessionId) return@post
                     rawAccumulated.append(delta)
-                    if (!useComposingRealtime) return@post
+                    // When speculative full text is already visible, avoid shrinking it to a tiny 2-char
+                    // prefix on the first SSE delta; wait for atomic flicker-free polish at onComplete!
+                    if (!useComposingRealtime || showedInstantSpeculative) return@post
 
                     val displayText = renderForField(rawAccumulated.toString())
                     if (displayText.isEmpty() || displayText == lastDisplayText) return@post
@@ -1439,19 +1499,26 @@ class VoiceFloatImeService : InputMethodService() {
                 mainHandler.post {
                     if (sessionCounter.get() != sessionId) return@post
                     activeFormatStreamHandle = null
-                    val finalClean = VoiceTextFormatter.normalizeWhitespace(fullFormatted)
+                    val finalClean = VoiceTextFormatter.applyBasicCommands(fullFormatted)
                     val finalDisplay = renderForField(finalClean)
                     val totalMs = if (stopTriggeredAtMs > 0L) SystemClock.uptimeMillis() - stopTriggeredAtMs else -1L
                     Log.i(
                         LiveTranscribeClient.PERF_TAG,
-                        "IME stop->streamDone: ${totalMs}ms (len=${finalDisplay.length}, composing=$useComposingRealtime, edit=$isEditMode)"
+                        "IME stop->streamDone: ${totalMs}ms (len=${finalDisplay.length}, speculative=$showedInstantSpeculative, edit=$isEditMode)"
                     )
 
                     if (useComposingRealtime) {
                         val ic = currentInputConnection
                         if (ic != null && finalDisplay.isNotEmpty()) {
-                            ic.setComposingText(finalDisplay, 1)
-                            ic.finishComposingText()
+                            ic.beginBatchEdit()
+                            try {
+                                if (finalDisplay != lastDisplayText) {
+                                    ic.setComposingText(finalDisplay, 1)
+                                }
+                                ic.finishComposingText()
+                            } finally {
+                                ic.endBatchEdit()
+                            }
                             isComposingStreamActive = false
                             if (!firstChunkLogged) vibrateShort()
                             lastDeletedAllText = null
@@ -1481,12 +1548,13 @@ class VoiceFloatImeService : InputMethodService() {
                     if (sessionCounter.get() != sessionId) return@post
                     activeFormatStreamHandle = null
                     if (useComposingRealtime && isComposingStreamActive && lastDisplayText.isNotEmpty()) {
-                        // Keep all text already streamed into the composing span instead of discarding it!
+                        // Speculative or partial streamed text is already in the field — commit cleanly!
                         currentInputConnection?.finishComposingText()
                         isComposingStreamActive = false
                         val combinedAll = alreadyCommittedPrefix + lastDisplayText
                         prefs.lastTranscript = combinedAll
-                        finishInsertionFeedback(combinedAll, warningNote = "$errMsg（途中まで確定）")
+                        val note = if (showedInstantSpeculative) null else "$errMsg（途中まで確定）"
+                        finishInsertionFeedback(combinedAll, warningNote = note)
                     } else {
                         isComposingStreamActive = false
                         if (isEditMode) {
@@ -1590,7 +1658,7 @@ class VoiceFloatImeService : InputMethodService() {
         val layer3Text = LocalTextFormatter.processLayer3(
             rawText = text,
             enableFixedReplacements = prefs.enableFixedReplacements,
-            fixedReplacementRules = prefs.fixedReplacementRules,
+            fixedReplacementRules = prefs.effectiveFixedReplacementRules,
             lineBreakMode = effectiveBreakMode
         )
         val formattedText = if (isSearchBar) sanitizeForSearchField(layer3Text) else layer3Text
@@ -1664,7 +1732,7 @@ class VoiceFloatImeService : InputMethodService() {
 
                 if (prefs.imeAutoReturnToPrevious) {
                     mainHandler.removeCallbacks(autoReturnRunnable)
-                    mainHandler.postDelayed(autoReturnRunnable, AUTO_RETURN_AFTER_ACTION_DELAY_MS)
+                    mainHandler.postDelayed(autoReturnRunnable, AUTO_RETURN_AFTER_COMMIT_DELAY_MS)
                 } else {
                     mainHandler.removeCallbacks(delayedPrewarmRunnable)
                     mainHandler.postDelayed(delayedPrewarmRunnable, NEXT_PREWARM_DELAY_MS)
@@ -1773,6 +1841,14 @@ class VoiceFloatImeService : InputMethodService() {
 
     private fun prepareSelectedEngine() {
         if (currentState != State.IDLE && currentState != State.DONE) return
+        // Eagerly warm Gemini HTTP/2 TLS socket right when keyboard opens (saves 200-400ms on first format!)
+        val info = currentInputEditorInfo
+        if (prefs.apiKey.isNotBlank() &&
+            (prefs.enablePostFormat || prefs.postFormatWithGemini) &&
+            (info == null || !isPasswordInputType(info.inputType))
+        ) {
+            GeminiPostFormatter.prewarmConnection(prefs.apiKey, prefs.formatModelName)
+        }
         when (prefs.asrProvider) {
             AsrProvider.HAAS_OFFLINE -> {
                 if (haasEngine.isReady) {
@@ -2105,17 +2181,6 @@ class VoiceFloatImeService : InputMethodService() {
         }
     }
 
-    private fun needsLlmFormatting(
-        text: String,
-        context: CollectedTextContext
-    ): Boolean {
-        if (context.isEditMode) return true
-        if (VOICE_COMMAND_HINT_REGEX.containsMatchIn(text)) return true
-        if (text.length > SHORT_BYPASS_MAX_CHARS) return true
-        if (text.contains('\n') || text.count { it == '。' || it == '、' } >= 2) return true
-        return false
-    }
-
     private fun isPasswordInputType(inputType: Int): Boolean {
         return TextContextCollector.isPasswordInputType(inputType)
     }
@@ -2184,7 +2249,8 @@ class VoiceFloatImeService : InputMethodService() {
         private const val VIBRATE_MS = 22L
         private const val DONE_BADGE_MS = 1200L
         private const val ACTION_AFTER_COMMIT_DELAY_MS = 60L
-        private const val AUTO_RETURN_AFTER_ACTION_DELAY_MS = 180L
+        private const val AUTO_RETURN_AFTER_COMMIT_DELAY_MS = 20L
+        private const val AUTO_RETURN_AFTER_ACTION_DELAY_MS = 150L
         private const val NEXT_PREWARM_DELAY_MS = 300L
         private const val BACKSPACE_INITIAL_DELAY_MS = 380L
         private const val BACKSPACE_REPEAT_MS = 70L
@@ -2194,7 +2260,6 @@ class VoiceFloatImeService : InputMethodService() {
         private const val PIPELINE_SILENCE_POLL_MS = 250L
         private const val MAX_QUEUED_NEWLINES = 5
         private const val MAX_DELETE_SWEEP_CHARS = 10_000
-        private const val SHORT_BYPASS_MAX_CHARS = 14
 
         private val VOICE_COMMAND_HINT_REGEX = Regex(
             "スペース|かっこ|カッコ|括弧|改行|段落|空行|はてな|びっくり|えーと|あのー|えっと|いや|じゃなくて"

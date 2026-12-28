@@ -154,6 +154,7 @@ app/src/main/java/com/example/voicefloat/
   - **ReDimNet2**（声紋抽出モデル `speaker.onnx`）— **MIT License**
   - **[ONNX Runtime](https://github.com/microsoft/onnxruntime)** — **MIT License**
   - **[OkHttp](https://github.com/square/okhttp)** / **AndroidX** — **Apache License 2.0**
+  - **[Unicode UCD (Unihan_Readings.txt)](https://www.unicode.org/Public/UCD/latest/ucd/)**（漢字読みテーブル `kanji_readings.tsv` の元データ）— **Unicode-3.0 License**
   - ※ 上記のモデルファイル本体は本リポジトリおよび APK には同梱しておらず、利用者の操作により各配布元から端末へ直接ダウンロードされます。
 - **外部 API（BYOK）について**:
   - Google Gemini API / Deepgram API / AmiVoice API の利用に伴うアカウント登録・API キー管理・利用料金・利用規約の遵守は、すべて利用者ご自身の責任で行ってください。

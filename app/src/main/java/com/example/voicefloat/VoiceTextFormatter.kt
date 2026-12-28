@@ -35,15 +35,28 @@ object VoiceTextFormatter {
         "(?:すみつき|隅付き)(?:かっこ|カッコ|括弧)\\s*([^()（）「」【】\\n]{1,60}?)\\s*(?:すみつき|隅付き)?(?:かっこ|カッコ|括弧)(?:とじ|閉じ|おわり|終わり)"
     )
 
-    // Common Japanese parenthetical reactions/tags spoken WITHOUT saying "かっこ閉じ" (e.g. カッコ笑い -> （笑い）)
+    // Inline reaction parentheticals spoken WITHOUT "かっこ閉じ"
+    // (e.g. 「ありがとうございます括弧汗。」 -> 「ありがとうございます（汗）」, 「それは困りましたね、かっこアセ。」 -> 「それは困りましたね（汗）」).
+    // Uses word-level negative lookbehinds (never a character class, so words ending in 「す」「き」 like 「ありがとうございます」 still match!).
+    private val REACTION_SHORTHAND_PARENS_REGEX = Regex(
+        "[。、 \\t　]*(?<!かぎ)(?<!カギ)(?<!鍵)(?<!すみつき)(?<!隅付き)(?:まる|丸)?(?:かっこ|カッコ|括弧|格好)[、・ \\t　]*(笑い|わらい|ワライ|笑|泣き|なき|ナキ|泣|亡き|無き|鳴き|汗|あせ|アセ|焦|爆|ばく|バク|怒|おこ|オコ)(?:。|(?=$|[\\s、？！!?]))?"
+    )
+
+    // Normalize already-parenthesized reaction tags produced directly by ASR/LLM
+    // (e.g. 「それは困りましたね、（アセ）。」 -> 「それは困りましたね（汗）」, 「それ楽しいよね。（笑い）」 -> 「それ楽しいよね（笑）」).
+    private val PARENS_REACTION_NORMALIZE_REGEX = Regex(
+        "[。、 \\t　]*[（(][ \\t　]*(笑い|わらい|ワライ|笑|泣き|なき|ナキ|泣|亡き|無き|鳴き|汗|あせ|アセ|焦|爆|ばく|バク|怒|おこ|オコ)[ \\t　]*[）)](?:。|(?=$|[\\s、？！!?]))?"
+    )
+
+    // Common Japanese tag parentheticals spoken WITHOUT saying "かっこ閉じ" (e.g. カッコ仮 -> （仮）)
     private val COMMON_SHORTHAND_PARENS_REGEX = Regex(
-        "(?<![かぎカギ鍵すみつき隅付き])(?:まる|丸)?(?:かっこ|カッコ|括弧)[ \\t　]*(笑い|わらい|笑|泣き|なき|泣|汗|あせ|爆|怒|仮|かり|注|ちゅう|略|りゃく|済|完|予定|確認中|調整中|重要|参考|補足|未定|要確認)"
+        "(?<!かぎ)(?<!カギ)(?<!鍵)(?<!すみつき)(?<!隅付き)(?:まる|丸)?(?:かっこ|カッコ|括弧)[、・ \\t　]*(仮|かり|カリ|注|ちゅう|チュウ|略|りゃく|リャク|済|完|予定|確認中|調整中|重要|参考|補足|未定|要確認)"
     )
 
     // General closing-less カッコ〇〇 right before punctuation, whitespace, or end-of-text,
     // strictly guarding normal words like かっこいい / かっこよく / かっこつけ / かっこ悪い.
     private val TRAILING_SHORTHAND_PARENS_REGEX = Regex(
-        "(?<![かぎカギ鍵すみつき隅付き])(?:まる|丸)?(?:かっこ|カッコ|括弧)[ \\t　]*(?!(?:いい|よく|よ|つけ|悪|わる|イイ|ヨ|ツケ|閉じ|とじ|おわり|終わり))([^()（）「」【】、。？！!?\\s]{1,15})(?=$|[、。？！!?\\s])"
+        "(?<!かぎ)(?<!カギ)(?<!鍵)(?<!すみつき)(?<!隅付き)(?:まる|丸)?(?:かっこ|カッコ|括弧)[ \\t　]*(?!(?:いい|よく|よ|つけ|悪|わる|イイ|ヨ|ツケ|閉じ|とじ|おわり|終わり))([^()（）「」【】、。？！!?\\s]{1,15})(?=$|[、。？！!?\\s])"
     )
 
     private val QUESTION_CMD_REGEX = Regex(
@@ -87,12 +100,28 @@ object VoiceTextFormatter {
     private val EXCESS_NEWLINES_REGEX = Regex("\\n{3,}")
 
     private val SHORTHAND_WORD_CANONICAL = mapOf(
-        "わらい" to "笑い",
-        "なき" to "泣き",
+        "笑い" to "笑",
+        "わらい" to "笑",
+        "ワライ" to "笑",
+        "泣き" to "泣",
+        "なき" to "泣",
+        "ナキ" to "泣",
+        "亡き" to "泣",
+        "無き" to "泣",
+        "鳴き" to "泣",
         "あせ" to "汗",
+        "アセ" to "汗",
+        "焦" to "汗",
+        "ばく" to "爆",
+        "バク" to "爆",
+        "おこ" to "怒",
+        "オコ" to "怒",
         "かり" to "仮",
+        "カリ" to "仮",
         "ちゅう" to "注",
-        "りゃく" to "略"
+        "チュウ" to "注",
+        "りゃく" to "略",
+        "リャク" to "略"
     )
 
     fun formatReadability(rawText: String, mode: LineBreakMode): String {
@@ -109,6 +138,16 @@ object VoiceTextFormatter {
         result = CORNER_BRACKETS_REGEX.replace(result) { "「${it.groupValues[1].trim()}」" }
         result = LENTICULAR_BRACKETS_REGEX.replace(result) { "【${it.groupValues[1].trim()}】" }
         result = FULL_PARENS_REGEX.replace(result) { "（${it.groupValues[1].trim()}）" }
+        result = REACTION_SHORTHAND_PARENS_REGEX.replace(result) { match ->
+            val rawWord = match.groupValues[1]
+            val canonical = SHORTHAND_WORD_CANONICAL[rawWord] ?: rawWord
+            "（$canonical）"
+        }
+        result = PARENS_REACTION_NORMALIZE_REGEX.replace(result) { match ->
+            val rawWord = match.groupValues[1]
+            val canonical = SHORTHAND_WORD_CANONICAL[rawWord] ?: rawWord
+            "（$canonical）"
+        }
         result = COMMON_SHORTHAND_PARENS_REGEX.replace(result) { match ->
             val rawWord = match.groupValues[1]
             val canonical = SHORTHAND_WORD_CANONICAL[rawWord] ?: rawWord

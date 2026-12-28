@@ -107,6 +107,13 @@ class Prefs(context: Context) {
                 // v12: Default off mid-speech pause-chopping live commit for clean full-context line breaks
                 editor.putBoolean(KEY_ENABLE_REALTIME_LIVE_COMMIT, DEFAULT_ENABLE_REALTIME_LIVE_COMMIT)
             }
+            if (currentVersion < 13) {
+                // v13: Ensure slow/quota-limited experimental alias (gemini-helium) is migrated to Flash-Lite GA
+                val currentFormatModel = prefs.getString(KEY_FORMAT_MODEL_NAME, null)?.trim()
+                if (currentFormatModel.equals("gemini-helium", ignoreCase = true)) {
+                    editor.putString(KEY_FORMAT_MODEL_NAME, DEFAULT_FORMAT_MODEL_NAME)
+                }
+            }
             editor.putInt(KEY_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION)
             editor.apply()
         }
@@ -321,6 +328,21 @@ class Prefs(context: Context) {
             prefs.edit().putString(KEY_FIXED_REPLACEMENT_RULES, value).apply()
         }
 
+    /**
+     * Combined 0ms offline replacement rules from both `fixed_replacement_rules` AND any
+     * explicit `誤表記=>正表記` / `＝＞` / `→` lines entered in `custom_dict`.
+     */
+    val effectiveFixedReplacementRules: String
+        get() {
+            val primary = fixedReplacementRules.trim()
+            val fromCustomDict = com.example.voicefloat.format.LocalTextFormatter.extractArrowRuleLines(customDict)
+            return when {
+                primary.isEmpty() -> fromCustomDict
+                fromCustomDict.isEmpty() -> primary
+                else -> "$primary\n$fromCustomDict"
+            }
+        }
+
     var enableWhisperMode: Boolean
         get() = prefs.getBoolean(KEY_ENABLE_WHISPER_MODE, DEFAULT_ENABLE_WHISPER_MODE)
         set(value) {
@@ -385,20 +407,34 @@ class Prefs(context: Context) {
         }
 
     fun getCustomDictionaryTerms(): List<String> {
-        return customDict
-            .lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .take(MAX_CUSTOM_DICT_TERMS)
-            .toList()
+        val result = LinkedHashSet<String>()
+        // 1. Unified user dictionary: most recently added target terms from fixed_replacement_rules first
+        val parsedRules = com.example.voicefloat.format.LocalTextFormatter.parseRules(fixedReplacementRules)
+        for (target in parsedRules.values.toList().asReversed()) {
+            val cleaned = target.trim()
+            if (cleaned.isNotEmpty()) {
+                result.add(cleaned)
+                if (result.size >= MAX_CUSTOM_DICT_TERMS) return result.toList()
+            }
+        }
+        // 2. Legacy custom_dict entries (backward compatibility)
+        for (rawLine in customDict.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#")) continue
+            val term = com.example.voicefloat.format.LocalTextFormatter.parseRuleLine(line)?.second
+                ?.takeIf { it.isNotBlank() }
+                ?: line
+            result.add(term)
+            if (result.size >= MAX_CUSTOM_DICT_TERMS) break
+        }
+        return result.toList()
     }
 
     companion object {
         const val PREFS_NAME = "voicefloat_prefs"
 
         private const val KEY_SCHEMA_VERSION = "prefs_schema_version"
-        private const val CURRENT_SCHEMA_VERSION = 12
+        private const val CURRENT_SCHEMA_VERSION = 13
 
         const val KEY_ASR_PROVIDER = "asr_provider"
         const val KEY_ASR_ENGINE = "asr_engine"

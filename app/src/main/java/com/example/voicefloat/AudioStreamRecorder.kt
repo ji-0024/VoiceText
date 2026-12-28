@@ -182,23 +182,25 @@ class AudioStreamRecorder {
 
     fun stop() {
         isRecording.set(false)
-        synchronized(recordLock) {
-            val recorder = audioRecord
-            if (recorder != null) {
+        val recorderToStop = synchronized(recordLock) { audioRecord }
+        if (recorderToStop != null) {
+            // Stop hardware asynchronously so AudioFlinger Binder IPC (~70-100ms) never blocks
+            // Haas/ASR finalization while still unblocking any in-progress recorder.read().
+            Thread({
                 try {
-                    if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                        recorder.stop()
+                    if (recorderToStop.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        recorderToStop.stop()
                     }
                 } catch (_: Throwable) {
                 }
-            }
+            }, "VoiceFloat-AudioStop").apply { isDaemon = true }.start()
         }
         val thread = recordThread
         recordThread = null
         if (thread != null && thread !== Thread.currentThread()) {
             try {
-                // Only wait briefly for the final partial chunk (<50ms) to flush.
-                thread.join(40L)
+                // Wait briefly (<=25ms) for the final 25ms PCM tail chunk to flush.
+                thread.join(25L)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
@@ -212,7 +214,7 @@ class AudioStreamRecorder {
         const val CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO
         const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
 
-        // 16000 samples/sec * 2 bytes/sample * 0.05 sec = 1600 bytes (~50ms) for snappy streaming.
-        const val CHUNK_SIZE_BYTES = 1600
+        // 16000 samples/sec * 2 bytes/sample * 0.025 sec = 800 bytes (~25ms) for ultra-low stop latency.
+        const val CHUNK_SIZE_BYTES = 800
     }
 }
