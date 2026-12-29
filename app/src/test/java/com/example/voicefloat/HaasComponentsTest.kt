@@ -127,9 +127,25 @@ class HaasComponentsTest {
             audio[i] = (0.3 * sin(2.0 * PI * 440.0 * i / sr)).toFloat()
         }
         val trimmed = HaasOnnxEngine.trimOuterSilence(audio, sr)
-        // Speech is 0.5s + 0.18s pad each side = ~0.86s (~13760 samples), well below original 40000
+        // Speech is 0.5s + 0.18s lead + 0.22s trail pad = ~0.90s (~14400 samples), well below original 40000
         assertTrue("Expected trimmed length < 20000, got ${trimmed.size}", trimmed.size < 20000)
         assertTrue("Expected trimmed length >= 8000, got ${trimmed.size}", trimmed.size >= 8000)
+
+        // Realistic room ambient hum (0.008 RMS) + isolated 20ms finger-tap click at t=0 + 0.6s speech (0.14 RMS)
+        val noisy = FloatArray(sr * 4) { i ->
+            (0.011 * sin(2.0 * PI * 120.0 * i / sr)).toFloat()
+        }
+        // Single 20ms tap click at start
+        for (i in 0 until (sr * 20 / 1000)) {
+            noisy[i] = (0.025 * sin(2.0 * PI * 500.0 * i / sr)).toFloat()
+        }
+        // Real speech from 1.8s to 2.4s
+        for (i in (sr * 18 / 10) until (sr * 24 / 10)) {
+            noisy[i] = (0.20 * sin(2.0 * PI * 440.0 * i / sr)).toFloat()
+        }
+        val trimmedNoisy = HaasOnnxEngine.trimOuterSilence(noisy, sr, whisperMode = false)
+        assertTrue("Expected noisy 4s clip trimmed below 2.0s, got ${trimmedNoisy.size}", trimmedNoisy.size < sr * 2)
+        assertTrue("Expected speech preserved (>= 0.6s), got ${trimmedNoisy.size}", trimmedNoisy.size >= sr * 6 / 10)
     }
 
     @Test
@@ -178,5 +194,38 @@ class HaasComponentsTest {
         assertNull(HaasVoiceprintManager.normalizeUnitVector(FloatArray(HaasVoiceprintManager.EMBEDDING_DIM)))
         val withNaN = raw.copyOf().also { it[0] = Float.NaN }
         assertNull(HaasVoiceprintManager.normalizeUnitVector(withNaN))
+    }
+
+    @Test
+    fun pauseVadDetectsNaturalBreathPauseInNoisyRoomWithInhaleGlitch() {
+        val chunkSamples = 1600 // 100ms at 16kHz
+        val session = HaasOnnxEngine.ActiveStreamSession(
+            gen = 1L,
+            batchMode = true,
+            enablePauseChunking = true,
+            requestedChunk = 1,
+            requestedRight = 6,
+            requestedMode = "punctuated",
+            speakerEmbedding = null,
+            speakerWeight = 0f,
+            onPartial = {},
+            onFinal = {},
+            onError = {}
+        )
+
+        // 2.2s of speech (RMS ~0.16) in a noisy room (ambient pause RMS ~0.024, above old 0.014 fixed threshold)
+        repeat(22) {
+            val flushed = session.updatePauseVadAndShouldFlush(chunkSamples, 0.16f, 0.012f)
+            assertEquals(false, flushed)
+        }
+        // Natural 0.60s breath pause (0.024 ambient) WITH a single 100ms breath inhale (0.050) in the middle
+        val pausePattern = floatArrayOf(0.024f, 0.023f, 0.050f, 0.024f, 0.022f, 0.023f)
+        var triggered = false
+        for (rms in pausePattern) {
+            if (session.updatePauseVadAndShouldFlush(chunkSamples, rms, 0.012f)) {
+                triggered = true
+            }
+        }
+        assertTrue("Expected adaptive breath-pause VAD to flush during 0.6s noisy pause", triggered)
     }
 }

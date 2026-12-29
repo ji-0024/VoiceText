@@ -114,4 +114,35 @@ class StreamingAsrProvidersTest {
 
         assertNull(DeepgramAsrClient.parseResultMessage("""{"type":"UtteranceEnd"}"""))
     }
+
+    @Test
+    fun amiVoiceProfileWordsAndDeepgramKeytermInjectionWorkSafely() {
+        val rules = linkedMapOf(
+            "あ" to "亜", // too short spoken (<2), must skip
+            "やまかわしょうじ" to "山川商事",
+            "しょうほかん" to "松保館",
+            "おかしな 語" to "スペース入り", // unsafe whitespace in target, must skip
+            "けあまねーじゃー" to "ケアマネジャー"
+        )
+        val profileWords = AmiVoiceAsrClient.formatProfileWords(rules)
+        // Newest-first, valid written<space>spoken entries separated by '|'
+        assertTrue(profileWords.startsWith("ケアマネジャー けあまねーじゃー"))
+        assertTrue(profileWords.contains("松保館 しょうほかん"))
+        assertTrue(profileWords.contains("山川商事 やまかわしょうじ"))
+        assertFalse(profileWords.contains("スペース入り"))
+        assertFalse(profileWords.contains("亜"))
+
+        val startWithWords = AmiVoiceAsrClient.buildStartCommand("SECRET_KEY", profileWords = profileWords)
+        assertTrue(startWithWords.contains("""profileWords="$profileWords""""))
+        assertTrue(startWithWords.endsWith("authorization=SECRET_KEY"))
+
+        val dgUrl = DeepgramAsrClient.buildStreamUrl(
+            keyterms = listOf("松保館", "山川商事", "松保館", "あ", "API 連携")
+        )
+        assertTrue(dgUrl.startsWith(DeepgramAsrClient.STREAM_URL))
+        assertTrue(dgUrl.contains("&keyterm="))
+        assertTrue(dgUrl.contains("API%20"))
+        // Duplicate and 1-char terms must not be added
+        assertEquals(3, dgUrl.split("&keyterm=").size - 1)
+    }
 }

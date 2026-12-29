@@ -22,6 +22,7 @@ data class CollectedTextContext(
     val precedingText: String = "",
     val selectedText: String = "",
     val customDictionary: List<String> = emptyList(),
+    val customDictionaryRules: List<String> = emptyList(),
     val isPasswordField: Boolean = false,
     val isSearchBar: Boolean = false
 ) {
@@ -167,6 +168,7 @@ object TextContextCollector {
             precedingText = preceding,
             selectedText = selected,
             customDictionary = prefs.getCustomDictionaryTerms(),
+            customDictionaryRules = prefs.getCustomDictionaryRuleEntries(),
             isPasswordField = false,
             isSearchBar = isSearchBar
         )

@@ -132,12 +132,17 @@ class HaasOnnxEngine(
         }
         val speakerWeight = if (speakerVp != null) prefs.myVoiceFocusStrength else 0f
 
+        val wantLiveCommit = prefs.enableRealtimeLiveCommit
+        val wantBackgroundPrefetch = prefs.enableFastStreamingFormat
         val newSession = ActiveStreamSession(
             gen = gen,
             batchMode = wantBatch,
-            // Only split mid-speech on breath pauses when live mid-speech commit is explicitly enabled;
-            // default full-context single-pass batch inference gives the cleanest punctuation & line breaks.
-            enablePauseChunking = wantBatch && prefs.enableRealtimeLiveCommit,
+            // Split on natural breath pauses for both live-commit AND invisible background prefetching
+            // (so long 15-60s utterances pre-decode Haas + pre-format Gemini while still speaking,
+            // without committing partial chunks mid-speech when live-commit is off).
+            enablePauseChunking = wantBatch && (wantLiveCommit || wantBackgroundPrefetch),
+            pauseMinSpeechSamples = if (wantLiveCommit) PAUSE_MIN_SPEECH_SAMPLES else PREFETCH_PAUSE_MIN_SPEECH_SAMPLES,
+            pauseSilenceSamples = if (wantLiveCommit) PAUSE_SILENCE_SAMPLES else PREFETCH_PAUSE_SILENCE_SAMPLES,
             requestedChunk = desiredChunk,
             requestedRight = desiredRight,
             requestedMode = desiredMode,
@@ -241,7 +246,9 @@ class HaasOnnxEngine(
                         session.batchCommittedParts.add(segText)
                         val cumulative = session.batchCommittedParts.joinToString("")
                         session.lastEmittedText = cumulative
-                        session.onPartial(cumulative)
+                        if (!session.finishing) {
+                            session.onPartial(cumulative)
+                        }
                     }
                 } catch (e: Throwable) {
                     Log.w(TAG, "Haas pause-chunk error (non-fatal): ${e.message}")
@@ -484,11 +491,24 @@ class HaasOnnxEngine(
         val sliceText = allTextParts.joinToString("")
         val totalMs = SystemClock.uptimeMillis() - tStart
         val audioSec = trimmed.size.toFloat() / cfg.sampleRate.toFloat()
+        val vadInfo = if (label == "batch") {
+            String.format(
+                Locale.US,
+                ", pause=%s(n=%d,rms=%.3f..%.3f,maxSil=%dms)",
+                session.enablePauseChunking,
+                session.pauseFlushCount,
+                if (session.diagMinRms == Float.MAX_VALUE) 0f else session.diagMinRms,
+                session.diagMaxRms,
+                session.diagMaxSilenceSamples * 1000 / cfg.sampleRate
+            )
+        } else {
+            ""
+        }
         Log.i(
             TAG,
             String.format(
                 Locale.US,
-                "Haas %s(%.2fs->%.2fs): mel=%dms enc=%dms dec=%dms total=%dms (EP=%s, threads=%d, focus=%.2f, len=%d)",
+                "Haas %s(%.2fs->%.2fs): mel=%dms enc=%dms dec=%dms total=%dms (EP=%s, threads=%d, focus=%.2f, len=%d%s)",
                 label,
                 audioSlice.size.toFloat() / cfg.sampleRate.toFloat(),
                 audioSec,
@@ -499,7 +519,8 @@ class HaasOnnxEngine(
                 HaasRuntimePool.getActiveProviderLabel(),
                 HaasRuntimePool.loadedThreads,
                 session.speakerWeight,
-                sliceText.length
+                sliceText.length,
+                vadInfo
             )
         )
         return sliceText
@@ -1062,10 +1083,12 @@ class HaasOnnxEngine(
         val convMask: FloatArray?
     )
 
-    private class ActiveStreamSession(
+    internal class ActiveStreamSession(
         val gen: Long,
         val batchMode: Boolean,
         val enablePauseChunking: Boolean,
+        val pauseMinSpeechSamples: Int = PAUSE_MIN_SPEECH_SAMPLES,
+        val pauseSilenceSamples: Int = PAUSE_SILENCE_SAMPLES,
         val requestedChunk: Int,
         val requestedRight: Int,
         val requestedMode: String,
@@ -1101,6 +1124,13 @@ class HaasOnnxEngine(
         private var pauseHasSpeech: Boolean = false
         private var pauseSpeechAccumSamples: Int = 0
         private var pauseTrailingSilenceSamples: Int = 0
+        private var pauseBriefGlitchUsed: Boolean = false
+        private var runningNoiseFloorRms: Float = -1f
+        private var runningSpeechPeakRms: Float = 0f
+        var pauseFlushCount: Int = 0
+        var diagMinRms: Float = Float.MAX_VALUE
+        var diagMaxRms: Float = 0f
+        var diagMaxSilenceSamples: Int = 0
 
         private var audioBuf: FloatArray = FloatArray(16_000 * 6)
         private var audioLen: Int = 0
@@ -1114,30 +1144,89 @@ class HaasOnnxEngine(
         private var cachedMasks: StreamingMasks? = null
 
         /**
-         * Tracks speech vs. silence in 16kHz batch mode. Returns `true` when the user has
-         * spoken for >= 1.1s and paused for >= 0.65s so that segment can be recognized
-         * asynchronously in ~150ms and prefetched into Layer 2 / live commit.
+         * Tracks speech vs. natural breath pauses in 16kHz batch mode using BOTH ambient noise
+         * floor and running speech peak RMS. Tolerates a single brief inhale/lip-smack chunk
+         * during a pause, and lowers pause requirement to 0.30s once continuous speech exceeds
+         * 14s so long 30-60s monologues still pre-decode smoothly in the background.
          */
         fun updatePauseVadAndShouldFlush(
             sampleCount: Int,
             chunkRms: Float,
             speechThreshold: Float
         ): Boolean {
-            if (chunkRms >= speechThreshold) {
-                pauseHasSpeech = true
-                pauseSpeechAccumSamples += sampleCount
-                pauseTrailingSilenceSamples = 0
-                return false
+            if (chunkRms < diagMinRms) diagMinRms = chunkRms
+            if (chunkRms > diagMaxRms) diagMaxRms = chunkRms
+            if (runningNoiseFloorRms < 0f) {
+                runningNoiseFloorRms = chunkRms
+            } else if (chunkRms < runningNoiseFloorRms) {
+                runningNoiseFloorRms = runningNoiseFloorRms * 0.72f + chunkRms * 0.28f
+            } else if (chunkRms < runningNoiseFloorRms * 1.6f) {
+                runningNoiseFloorRms = runningNoiseFloorRms * 0.96f + chunkRms * 0.04f
             }
-            if (!pauseHasSpeech) return false
-            pauseSpeechAccumSamples += sampleCount
-            pauseTrailingSilenceSamples += sampleCount
-            if (pauseSpeechAccumSamples >= PAUSE_MIN_SPEECH_SAMPLES &&
-                pauseTrailingSilenceSamples >= PAUSE_SILENCE_SAMPLES
+
+            // Track running speech energy peak (gently decaying so volume changes adapt naturally)
+            runningSpeechPeakRms = maxOf(runningSpeechPeakRms * 0.992f, chunkRms)
+
+            val peakBasedCutoff = if (runningSpeechPeakRms >= speechThreshold * 2.2f) {
+                runningSpeechPeakRms * 0.24f
+            } else {
+                0f
+            }
+            val adaptiveThreshold = maxOf(
+                speechThreshold,
+                runningNoiseFloorRms * 1.75f,
+                peakBasedCutoff
+            ).let { raw ->
+                // Never raise cutoff above 38% of active speech peak so quiet syllables aren't cut
+                if (runningSpeechPeakRms > speechThreshold * 2.0f) {
+                    minOf(raw, runningSpeechPeakRms * 0.38f)
+                } else {
+                    raw
+                }
+            }
+
+            val isActiveSpeech = chunkRms >= adaptiveThreshold
+            if (isActiveSpeech) {
+                // Tolerate a single brief low-energy breath/inhale chunk once already inside a pause
+                val isBriefLowBreath = pauseHasSpeech &&
+                    pauseTrailingSilenceSamples >= PAUSE_GLITCH_MIN_SILENCE_SAMPLES &&
+                    !pauseBriefGlitchUsed &&
+                    runningSpeechPeakRms > 0f &&
+                    chunkRms < runningSpeechPeakRms * 0.45f
+                if (isBriefLowBreath) {
+                    pauseBriefGlitchUsed = true
+                    pauseSpeechAccumSamples += sampleCount
+                    pauseTrailingSilenceSamples += sampleCount
+                } else {
+                    pauseHasSpeech = true
+                    pauseSpeechAccumSamples += sampleCount
+                    pauseTrailingSilenceSamples = 0
+                    pauseBriefGlitchUsed = false
+                    return false
+                }
+            } else {
+                if (!pauseHasSpeech) return false
+                pauseSpeechAccumSamples += sampleCount
+                pauseTrailingSilenceSamples += sampleCount
+                pauseBriefGlitchUsed = false
+            }
+
+            if (pauseTrailingSilenceSamples > diagMaxSilenceSamples) {
+                diagMaxSilenceSamples = pauseTrailingSilenceSamples
+            }
+            val requiredSilenceSamples = if (pauseSpeechAccumSamples >= PAUSE_LONG_MONOLOGUE_SAMPLES) {
+                minOf(pauseSilenceSamples, PAUSE_LONG_MONOLOGUE_SILENCE_SAMPLES)
+            } else {
+                pauseSilenceSamples
+            }
+            if (pauseSpeechAccumSamples >= pauseMinSpeechSamples &&
+                pauseTrailingSilenceSamples >= requiredSilenceSamples
             ) {
                 pauseHasSpeech = false
                 pauseSpeechAccumSamples = 0
                 pauseTrailingSilenceSamples = 0
+                pauseBriefGlitchUsed = false
+                pauseFlushCount++
                 return true
             }
             return false
@@ -1225,7 +1314,7 @@ class HaasOnnxEngine(
         }
     }
 
-    private data class HaasConfig(
+    internal data class HaasConfig(
         val sampleRate: Int,
         val mel: HaasMelFrontend.MelConfig,
         val subsampling: Int,
@@ -1325,18 +1414,26 @@ class HaasOnnxEngine(
         private const val BATCH_MAX_SINGLE_SEC = 25
         private const val BATCH_CHUNK_SEC = 20
         private const val PAUSE_MIN_SPEECH_SAMPLES = 16_000 * 11 / 10 // 1.1s minimum speech before pause split
-        private const val PAUSE_SILENCE_SAMPLES = 16_000 * 65 / 100   // 0.65s breath pause triggers async slice
-        private const val PAUSE_NORMAL_RMS_THRESHOLD = 0.014f
-        private const val PAUSE_WHISPER_RMS_THRESHOLD = 0.005f
+        private const val PAUSE_SILENCE_SAMPLES = 16_000 * 50 / 100   // 0.50s breath pause triggers async slice
+        private const val PREFETCH_PAUSE_MIN_SPEECH_SAMPLES = 16_000 * 20 / 10 // 2.0s speech before invisible background prefetch
+        private const val PREFETCH_PAUSE_SILENCE_SAMPLES = 16_000 * 50 / 100   // 0.50s natural sentence pause for clean prefetch
+        private const val PAUSE_GLITCH_MIN_SILENCE_SAMPLES = 16_000 * 18 / 100 // 0.18s into pause before tolerating a single breath glitch
+        private const val PAUSE_LONG_MONOLOGUE_SAMPLES = 16_000 * 7            // 7s continuous speech -> trigger at next 0.30s clause dip
+        private const val PAUSE_LONG_MONOLOGUE_SILENCE_SAMPLES = 16_000 * 30 / 100
+        private const val PAUSE_NORMAL_RMS_THRESHOLD = 0.012f
+        private const val PAUSE_WHISPER_RMS_THRESHOLD = 0.0045f
         private const val SILENCE_FRAME_MS = 20
         private const val SILENCE_PAD_MS = 180
+        private const val SILENCE_TRAILING_PAD_MS = 220
         private const val WHISPER_SILENCE_PAD_MS = 260
         private const val SILENCE_RMS_THRESHOLD = 0.0035f
         private const val WHISPER_SILENCE_RMS_THRESHOLD = 0.0012f
 
         /**
-         * Conservatively trims long leading/trailing near-silence (keeping padding on both
-         * ends) to shrink Conformer `T^2` self-attention cost without clipping quiet consonants.
+         * Adaptively trims leading/trailing room-noise silence (keeping generous padding on both
+         * ends) to shrink Conformer `T^2` self-attention cost without clipping quiet consonants
+         * or whispers. Estimates each utterance's own ambient noise floor (15th percentile RMS)
+         * and ignores isolated 20ms button-tap clicks.
          */
         internal fun trimOuterSilence(
             audio: FloatArray,
@@ -1345,11 +1442,11 @@ class HaasOnnxEngine(
         ): FloatArray {
             val frameLen = (sampleRate * SILENCE_FRAME_MS) / 1000
             if (frameLen <= 0 || audio.size < frameLen * 6) return audio
-            val rmsThreshold = if (whisperMode) WHISPER_SILENCE_RMS_THRESHOLD else SILENCE_RMS_THRESHOLD
-            val padMs = if (whisperMode) WHISPER_SILENCE_PAD_MS else SILENCE_PAD_MS
+            val baseThreshold = if (whisperMode) WHISPER_SILENCE_RMS_THRESHOLD else SILENCE_RMS_THRESHOLD
+            val leadPadMs = if (whisperMode) WHISPER_SILENCE_PAD_MS else SILENCE_PAD_MS
+            val trailPadMs = if (whisperMode) WHISPER_SILENCE_PAD_MS else SILENCE_TRAILING_PAD_MS
             val nFrames = audio.size / frameLen
-            var firstActive = -1
-            var lastActive = -1
+            val frameRms = FloatArray(nFrames)
             for (f in 0 until nFrames) {
                 val base = f * frameLen
                 var sumSq = 0.0
@@ -1357,16 +1454,49 @@ class HaasOnnxEngine(
                     val v = audio[base + i].toDouble()
                     sumSq += v * v
                 }
-                val rms = sqrt(sumSq / frameLen).toFloat()
-                if (rms >= rmsThreshold) {
+                frameRms[f] = sqrt(sumSq / frameLen).toFloat()
+            }
+
+            val sortedRms = frameRms.copyOf().apply { sort() }
+            val noiseFloor = sortedRms[(nFrames * 15) / 100]
+            val peakRms = sortedRms[((nFrames * 95) / 100).coerceAtMost(nFrames - 1)]
+            if (peakRms < baseThreshold) return FloatArray(0)
+
+            val rmsThreshold = if (peakRms > noiseFloor * 2.2f) {
+                val noiseMult = if (whisperMode) 1.7f else 2.2f
+                val peakFrac = if (whisperMode) 0.06f else 0.10f
+                maxOf(
+                    baseThreshold,
+                    minOf(noiseFloor * noiseMult, peakRms * 0.25f),
+                    peakRms * peakFrac
+                )
+            } else {
+                baseThreshold
+            }
+
+            // Require 2 consecutive active frames (40ms) or a strong frame (>= 2.5x threshold)
+            // so isolated 20ms finger-tap clicks at start/end never defeat silence trimming.
+            val strongThreshold = rmsThreshold * 2.5f
+            var firstActive = -1
+            var lastActive = -1
+            for (f in 0 until nFrames) {
+                val curr = frameRms[f]
+                val isSpeechFrame = curr >= strongThreshold || (
+                    curr >= rmsThreshold && (
+                        (f + 1 < nFrames && frameRms[f + 1] >= rmsThreshold) ||
+                            (f > 0 && frameRms[f - 1] >= rmsThreshold)
+                        )
+                    )
+                if (isSpeechFrame) {
                     if (firstActive < 0) firstActive = f
                     lastActive = f
                 }
             }
             if (firstActive < 0) return FloatArray(0)
-            val padSamples = (sampleRate * padMs) / 1000
-            val startSample = maxOf(0, firstActive * frameLen - padSamples)
-            val endSample = minOf(audio.size, (lastActive + 1) * frameLen + padSamples)
+            val leadPadSamples = (sampleRate * leadPadMs) / 1000
+            val trailPadSamples = (sampleRate * trailPadMs) / 1000
+            val startSample = maxOf(0, firstActive * frameLen - leadPadSamples)
+            val endSample = minOf(audio.size, (lastActive + 1) * frameLen + trailPadSamples)
             if (startSample == 0 && endSample == audio.size) return audio
             return audio.copyOfRange(startSample, endSample)
         }

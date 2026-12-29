@@ -54,9 +54,9 @@ object GeminiPostFormatter {
 
     private const val REST_GENERATE_BASE_URL =
         "https://generativelanguage.googleapis.com/v1beta/models"
-    private const val CONNECT_TIMEOUT_SEC = 3L
-    private const val READ_TIMEOUT_SEC = 4L
-    private const val CALL_TIMEOUT_SEC = 6L
+    private const val CONNECT_TIMEOUT_SEC = 4L
+    private const val READ_TIMEOUT_SEC = 8L
+    private const val CALL_TIMEOUT_SEC = 12L
     // Shorter pool keep-alive (45s) avoids hanging on stale NAT/HTTP2 sockets after phone sleep or Wi-Fi switch
     private const val POOL_KEEP_ALIVE_SEC = 45L
     private const val PREWARM_INTERVAL_MS = 30_000L
@@ -168,7 +168,7 @@ object GeminiPostFormatter {
     ): String {
         val cleanModel = cleanModelName(modelName)
         val systemInstruction = systemInstructionOverride?.takeIf { it.isNotBlank() }
-            ?: PromptTemplates.buildSystemInstruction(promptMode, context)
+            ?: PromptTemplates.buildSystemInstruction(promptMode, context, rawText)
         val userContent = PromptTemplates.buildUserContent(rawText, context)
 
         val generationConfig = JSONObject().apply {

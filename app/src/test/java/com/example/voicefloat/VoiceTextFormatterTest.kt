@@ -28,6 +28,26 @@ class VoiceTextFormatterTest {
             VoiceTextFormatter.applyBasicCommands("テスト半角スペースサンプル")
         )
         assertEquals(
+            "田中太郎　自宅訪問。",
+            VoiceTextFormatter.applyBasicCommands("田中太郎スペース自宅訪問。")
+        )
+        assertEquals(
+            "たなかたろう　じたくほうもん",
+            VoiceTextFormatter.applyBasicCommands("たなかたろうすぺーすじたくほうもん")
+        )
+        assertEquals(
+            "田中太郎　自宅訪問。",
+            VoiceTextFormatter.applyBasicCommands("田中太郎、スペース、自宅訪問。")
+        )
+        assertEquals(
+            "作業スペースを確保してスペースキーを押します。",
+            VoiceTextFormatter.applyBasicCommands("作業スペースを確保してスペースキーを押します。")
+        )
+        assertEquals(
+            "フリースペースを空けてください。",
+            VoiceTextFormatter.applyBasicCommands("フリースペースを空けてください。")
+        )
+        assertEquals(
             "1行目\n2行目",
             VoiceTextFormatter.applyBasicCommands("1行目 改行 2行目")
         )

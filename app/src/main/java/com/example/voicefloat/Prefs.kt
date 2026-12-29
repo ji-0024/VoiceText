@@ -406,6 +406,44 @@ class Prefs(context: Context) {
             prefs.edit().putString(KEY_CUSTOM_DICT, value).apply()
         }
 
+    fun getParsedReplacementRules(): LinkedHashMap<String, String> {
+        return com.example.voicefloat.format.LocalTextFormatter.parseRules(effectiveFixedReplacementRules)
+    }
+
+    /**
+     * Returns reading=>target pairs (newest-first, up to [MAX_CUSTOM_DICT_TERMS]) for Layer 2 AI
+     * post-formatting so Gemini receives BOTH the phonetic reading and exact spelling.
+     */
+    fun getCustomDictionaryRuleEntries(): List<String> {
+        val result = LinkedHashSet<String>()
+        val parsedRules = getParsedReplacementRules()
+        for ((from, to) in parsedRules.entries.toList().asReversed()) {
+            val cleanFrom = from.trim()
+            val cleanTo = to.trim()
+            if (cleanTo.isEmpty()) continue
+            val entry = if (cleanFrom.isNotEmpty() && cleanFrom != cleanTo) {
+                "$cleanFrom=>$cleanTo"
+            } else {
+                cleanTo
+            }
+            result.add(entry)
+            if (result.size >= MAX_CUSTOM_DICT_TERMS) return result.toList()
+        }
+        for (rawLine in customDict.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#")) continue
+            val pair = com.example.voicefloat.format.LocalTextFormatter.parseRuleLine(line)
+            val entry = if (pair != null && pair.second.isNotBlank()) {
+                if (pair.first != pair.second) "${pair.first}=>${pair.second}" else pair.second
+            } else {
+                line
+            }
+            result.add(entry)
+            if (result.size >= MAX_CUSTOM_DICT_TERMS) break
+        }
+        return result.toList()
+    }
+
     fun getCustomDictionaryTerms(): List<String> {
         val result = LinkedHashSet<String>()
         // 1. Unified user dictionary: most recently added target terms from fixed_replacement_rules first

@@ -705,7 +705,7 @@ class MainActivity : AppCompatActivity() {
 
         fixedRulesCard.addView(
             Button(this).apply {
-                text = "業界別プリセットを追記"
+                text = "業界別プリセットを追記・削除"
                 setOnClickListener {
                     showIndustryPresetPickerDialog()
                 }
@@ -1883,6 +1883,11 @@ class MainActivity : AppCompatActivity() {
         }
         dialogLayout.addView(countText, matchWrapParams(bottomMarginDp = 6))
 
+        val dedupButton = Button(this).apply {
+            visibility = View.GONE
+        }
+        dialogLayout.addView(dedupButton, matchWrapParams(bottomMarginDp = 6))
+
         val emptyText = TextView(this).apply {
             text = "該当するルールはありません。「＋ 新規登録」から追加できます。"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -1938,6 +1943,31 @@ class MainActivity : AppCompatActivity() {
             }
             emptyText.visibility = if (filteredEntries.isEmpty()) View.VISIBLE else View.GONE
             listView.visibility = if (filteredEntries.isEmpty()) View.GONE else View.VISIBLE
+
+            val (_, dupCount) = LocalTextFormatter.deduplicateRules(prefs.fixedReplacementRules)
+            if (dupCount > 0) {
+                dedupButton.text = "🧹 重複・不要ルールをまとめて削除（${dupCount}件）"
+                dedupButton.visibility = View.VISIBLE
+            } else {
+                dedupButton.visibility = View.GONE
+            }
+        }
+
+        dedupButton.setOnClickListener {
+            val (cleaned, removedCount) = LocalTextFormatter.deduplicateRules(prefs.fixedReplacementRules)
+            if (removedCount <= 0) {
+                Toast.makeText(this, "重複ルールはありませんでした", Toast.LENGTH_SHORT).show()
+                refreshList()
+                return@setOnClickListener
+            }
+            prefs.fixedReplacementRules = cleaned
+            updateFixedRulesSummary()
+            refreshList()
+            Toast.makeText(
+                this,
+                "重複・不要ルールを ${removedCount}件 削除しました",
+                Toast.LENGTH_SHORT
+            ).show()
         }
 
         searchInput.addTextChangedListener(object : TextWatcher {
@@ -2130,27 +2160,58 @@ class MainActivity : AppCompatActivity() {
 
     private fun showIndustryPresetPickerDialog() {
         val presets = ReplacementPreset.entries
+        val currentRaw = prefs.fixedReplacementRules
         val labels = presets.map { preset ->
-            val count = LocalTextFormatter.parseRules(preset.rulesText).size
-            "${preset.displayName}（${count}件）"
+            val preview = LocalTextFormatter.mergeRulesDeduplicated(currentRaw, preset.rulesText)
+            val total = preview.addedCount + preview.skippedDuplicateCount
+            if (preview.addedCount == 0) {
+                "${preset.displayName}（登録済み・${total}件）"
+            } else if (preview.skippedDuplicateCount > 0) {
+                "${preset.displayName}（未登録 ${preview.addedCount}件 / 重複 ${preview.skippedDuplicateCount}件）"
+            } else {
+                "${preset.displayName}（${total}件）"
+            }
         }.toTypedArray()
 
         AlertDialog.Builder(this)
-            .setTitle("業界別プリセットを追記")
+            .setTitle("業界別プリセットを追記・削除")
             .setItems(labels) { _, which ->
                 val selected = presets.getOrNull(which) ?: return@setItems
                 val current = prefs.fixedReplacementRules
-                val (merged, addedCount) = LocalTextFormatter.mergeRules(
+                val mergeRes = LocalTextFormatter.mergeRulesDeduplicated(
                     existingRaw = current,
                     incomingRaw = selected.rulesText
                 )
-                prefs.fixedReplacementRules = merged
+                if (mergeRes.addedCount == 0) {
+                    // Already registered -> offer to remove this preset cleanly
+                    AlertDialog.Builder(this)
+                        .setTitle("${selected.displayName}プリセットは登録済みです")
+                        .setMessage("重複して二重登録されることはありません。このプリセットのルールを一覧から削除しますか？")
+                        .setPositiveButton("このプリセットを削除") { _, _ ->
+                            val (updated, removed) = LocalTextFormatter.removePresetRules(
+                                existingRaw = prefs.fixedReplacementRules,
+                                presetRulesRaw = selected.rulesText
+                            )
+                            prefs.fixedReplacementRules = updated
+                            updateFixedRulesSummary()
+                            Toast.makeText(
+                                this@MainActivity,
+                                "${selected.displayName}プリセット（${removed}件）を削除しました",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        .setNegativeButton("キャンセル", null)
+                        .show()
+                    return@setItems
+                }
+                prefs.fixedReplacementRules = mergeRes.mergedText
                 updateFixedRulesSummary()
-                Toast.makeText(
-                    this@MainActivity,
-                    "${selected.displayName}プリセット（${addedCount}件）を追記しました",
-                    Toast.LENGTH_SHORT
-                ).show()
+                val msg = if (mergeRes.skippedDuplicateCount > 0) {
+                    "${selected.displayName}: 新規 ${mergeRes.addedCount}件を追加（重複 ${mergeRes.skippedDuplicateCount}件スキップ）"
+                } else {
+                    "${selected.displayName}プリセット（${mergeRes.addedCount}件）を追記しました"
+                }
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("キャンセル", null)
             .show()
@@ -2173,25 +2234,28 @@ class MainActivity : AppCompatActivity() {
             .setTitle("置換ルールのインポート（${count}件）")
             .setMessage("読み込んだ ${count}件 のルールを既存のルールに追加（マージ）しますか？ それとも上書きしますか？")
             .setPositiveButton("既存ルールに追加（マージ）") { _, _ ->
-                val (merged, importedCount) = LocalTextFormatter.mergeRules(
+                val mergeRes = LocalTextFormatter.mergeRulesDeduplicated(
                     existingRaw = prefs.fixedReplacementRules,
                     incomingRaw = rawContent
                 )
-                prefs.fixedReplacementRules = merged
+                prefs.fixedReplacementRules = mergeRes.mergedText
                 updateFixedRulesSummary()
-                Toast.makeText(
-                    this,
-                    "${importedCount}件のルールを読み込みました",
-                    Toast.LENGTH_SHORT
-                ).show()
+                val msg = if (mergeRes.skippedDuplicateCount > 0) {
+                    "新規 ${mergeRes.addedCount}件を追加しました（重複 ${mergeRes.skippedDuplicateCount}件スキップ）"
+                } else {
+                    "${mergeRes.addedCount}件のルールを読み込みました"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             }
             .setNeutralButton("上書き") { _, _ ->
-                val (normalized, importedCount) = LocalTextFormatter.normalizeImportedRules(rawContent)
-                prefs.fixedReplacementRules = normalized
+                val (normalized, _) = LocalTextFormatter.normalizeImportedRules(rawContent)
+                val (deduped, _) = LocalTextFormatter.deduplicateRules(normalized)
+                val finalCount = LocalTextFormatter.parseRules(deduped).size
+                prefs.fixedReplacementRules = deduped
                 updateFixedRulesSummary()
                 Toast.makeText(
                     this,
-                    "${importedCount}件のルールで上書きしました",
+                    "${finalCount}件のルールで上書きしました（重複整理済み）",
                     Toast.LENGTH_SHORT
                 ).show()
             }

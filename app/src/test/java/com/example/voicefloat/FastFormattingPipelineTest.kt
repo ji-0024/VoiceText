@@ -279,6 +279,39 @@ class FastFormattingPipelineTest {
                 context = chatCtx
             )
         )
+        // Spoken 「スペース」 resolved locally to full-width space 「　」 + everyday words 「まず」「思いやり」「駐車スペース」 bypass LLM (0ms!)
+        assertFalse(
+            LocalTextPreprocessor.needsLlmFormattingAfterPreprocess(
+                preprocessedText = LocalTextPreprocessor.preprocessForLlm(
+                    rawText = "田中太郎スペース自宅訪問。",
+                    enableFixedReplacements = false,
+                    fixedReplacementRules = ""
+                ),
+                rawText = "田中太郎スペース自宅訪問。",
+                context = chatCtx
+            )
+        )
+        assertFalse(
+            LocalTextPreprocessor.needsLlmFormattingAfterPreprocess(
+                preprocessedText = "まず確認します。",
+                rawText = "まず確認します。",
+                context = chatCtx
+            )
+        )
+        assertFalse(
+            LocalTextPreprocessor.needsLlmFormattingAfterPreprocess(
+                preprocessedText = "思いやりが大切です。",
+                rawText = "思いやりが大切です。",
+                context = chatCtx
+            )
+        )
+        assertFalse(
+            LocalTextPreprocessor.needsLlmFormattingAfterPreprocess(
+                preprocessedText = "駐車スペースが空いています。",
+                rawText = "駐車スペースが空いています。",
+                context = chatCtx
+            )
+        )
 
         // Self-correction, lists, business email, long text, and edit mode MUST still invoke Gemini
         assertTrue(

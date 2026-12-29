@@ -9,6 +9,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.util.ArrayDeque
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -19,11 +20,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Deepgram Nova-3 Japanese real-time WebSocket streaming ASR client.
  *
  * Endpoint:
- * `wss://api.deepgram.com/v1/listen?model=nova-3&language=ja&encoding=linear16&sample_rate=16000&channels=1&interim_results=true&punctuate=true&smart_format=true`
+ * `wss://api.deepgram.com/v1/listen?model=nova-3&language=ja&encoding=linear16&sample_rate=16000&channels=1&interim_results=true&punctuate=true&smart_format=true[&keyterm=...]`
  * Auth header: `Authorization: Token <deepgram_api_key>`
  */
 class DeepgramAsrClient(
-    private val apiKey: String
+    private val apiKey: String,
+    private val keyterms: List<String> = emptyList()
 ) : StreamingAsrClient {
 
     private val lock = Any()
@@ -37,6 +39,8 @@ class DeepgramAsrClient(
     private var released = false
     private var latestInterim = ""
     private var stopRequestedAtMs = 0L
+    private var usedKeytermsInAttempt = false
+    private var retriedWithoutKeyterms = false
 
     private var onPartialCb: ((String) -> Unit)? = null
     private var onFinalCb: ((String) -> Unit)? = null
@@ -65,14 +69,22 @@ class DeepgramAsrClient(
             pendingChunks.clear()
             finalizedSegments.setLength(0)
             latestInterim = ""
+            usedKeytermsInAttempt = false
+            retriedWithoutKeyterms = false
             onPartialCb = onPartial
             onFinalCb = onFinal
             onErrorCb = onError
             terminalDispatched.set(false)
         }
 
+        connectWebSocket(cleanKey, includeKeyterms = keyterms.isNotEmpty())
+    }
+
+    private fun connectWebSocket(cleanKey: String, includeKeyterms: Boolean) {
+        val url = if (includeKeyterms) buildStreamUrl(keyterms) else STREAM_URL
+        val hasKeyterms = url.length > STREAM_URL.length
         val request = Request.Builder()
-            .url(STREAM_URL)
+            .url(url)
             .header("Authorization", "Token $cleanKey")
             .build()
 
@@ -81,8 +93,9 @@ class DeepgramAsrClient(
                 val queued: List<ByteArray>
                 val shouldFinalize: Boolean
                 synchronized(lock) {
-                    if (released) return
+                    if (released || this@DeepgramAsrClient.webSocket !== webSocket) return
                     isOpen = true
+                    usedKeytermsInAttempt = hasKeyterms
                     queued = ArrayList(pendingChunks)
                     pendingChunks.clear()
                     shouldFinalize = stopRequested && !finalizeSent
@@ -98,13 +111,34 @@ class DeepgramAsrClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                val isActive = synchronized(lock) { !released && this@DeepgramAsrClient.webSocket === webSocket }
+                if (!isActive) return
                 handleServerMessage(text)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val shouldRetryPlain: Boolean
                 val fallback = synchronized(lock) {
-                    if (released) return
-                    buildCombinedTranscriptLocked()
+                    if (released || this@DeepgramAsrClient.webSocket !== webSocket) return
+                    if (response?.code == 400 && hasKeyterms && !retriedWithoutKeyterms) {
+                        retriedWithoutKeyterms = true
+                        usedKeytermsInAttempt = false
+                        isOpen = false
+                        this@DeepgramAsrClient.webSocket = null
+                        shouldRetryPlain = true
+                        ""
+                    } else {
+                        shouldRetryPlain = false
+                        buildCombinedTranscriptLocked()
+                    }
+                }
+                if (shouldRetryPlain) {
+                    Log.w(
+                        LiveTranscribeClient.PERF_TAG,
+                        "Deepgram HTTP 400 with keyterms, retrying plain STREAM_URL"
+                    )
+                    connectWebSocket(cleanKey, includeKeyterms = false)
+                    return
                 }
                 if (fallback.isNotEmpty()) {
                     dispatchFinal(fallback, closeSocket = false)
@@ -120,7 +154,7 @@ class DeepgramAsrClient(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 val textSoFar = synchronized(lock) {
-                    if (released) return
+                    if (released || this@DeepgramAsrClient.webSocket !== webSocket) return
                     buildCombinedTranscriptLocked()
                 }
                 if (stopRequested || textSoFar.isNotEmpty()) {
@@ -367,6 +401,53 @@ class DeepgramAsrClient(
         private const val MAX_PENDING_CHUNKS = 300
         private const val FINALIZE_TIMEOUT_MS = 2200L
         private const val POST_FINAL_GRACE_MS = 180L
+        private const val MAX_KEYTERMS = 50
+        private const val MAX_KEYTERM_TOKENS = 320
+        private const val MAX_STREAM_URL_LENGTH = 3500
+
+        /**
+         * Builds the Deepgram Nova-3 WebSocket URL with repeated `keyterm=` query params,
+         * conservatively bounded well below Nova-3's 500-token hard limit and safe URL length.
+         */
+        internal fun buildStreamUrl(
+            keyterms: List<String>,
+            maxTerms: Int = MAX_KEYTERMS,
+            maxTokenBudget: Int = MAX_KEYTERM_TOKENS,
+            maxUrlLength: Int = MAX_STREAM_URL_LENGTH
+        ): String {
+            if (keyterms.isEmpty() || maxTerms <= 0) return STREAM_URL
+            val sb = StringBuilder(STREAM_URL)
+            val seen = HashSet<String>()
+            var termCount = 0
+            var tokenEstimate = 0
+
+            for (raw in keyterms) {
+                val term = raw.trim()
+                if (term.length < 2 || term.length > 20) continue
+                if ('\n' in term || '\r' in term) continue
+                if (!seen.add(term)) continue
+
+                val estTokens = estimateKeytermTokens(term)
+                if (tokenEstimate + estTokens > maxTokenBudget) break
+                val encoded = URLEncoder.encode(term, "UTF-8").replace("+", "%20")
+                val param = "&keyterm=$encoded"
+                if (sb.length + param.length > maxUrlLength) break
+
+                sb.append(param)
+                tokenEstimate += estTokens
+                termCount++
+                if (termCount >= maxTerms) break
+            }
+            return sb.toString()
+        }
+
+        private fun estimateKeytermTokens(term: String): Int {
+            var tokens = 0
+            for (c in term) {
+                tokens += if (c.code > 0x7F) 2 else 1
+            }
+            return tokens.coerceAtLeast(2)
+        }
 
         private val sharedClient: OkHttpClient by lazy {
             OkHttpClient.Builder()

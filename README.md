@@ -13,10 +13,10 @@
 ### 1. 4択エンジン切替（デフォルト：Haas オフライン）
 設定画面のプルダウンおよびキーボード右上のバッジから、4種類の音声認識エンジンを切り替えられます。プロバイダーごとに API キーを個別保存するため、切替時の再入力は不要です。
 
-- **Haas-ja-v1.5（オフライン）【デフォルト】**: API キー不要・端末内 ONNX（INT8 量子化）推論。一括高速モードにより録音中 CPU 負荷を抑えつつ低遅延で確定します。
-- **Google Gemini Live**: WebSocket 双方向ストリーミングによる高精度な日本語文字起こし（プリウォーム接続対応）。
-- **Deepgram（Nova-3 日本語）**: `model=nova-3&language=ja`（16kHz linear16）による超低遅延 WebSocket ストリーミング。
-- **AmiVoice API（日本語特化）**: 国産 WebSocket（WRP / `LSB16K`）対応・ログ保存なし（`/v1/nolog/`）切替スイッチ付き。
+- **Haas-ja-v1.5（オフライン）【デフォルト】**: API キー不要・端末内 ONNX（INT8 量子化）推論。一括高速モード＋適応型無音トリミング＋長文の息継ぎ裏先読みにより、録音中 CPU 負荷を抑えつつ低遅延で確定します。
+- **Google Gemini Live**: WebSocket 双方向ストリーミングによる高精度な日本語文字起こし（プリウォーム接続・`customVocabulary` 辞書対応）。
+- **Deepgram（Nova-3 日本語）**: `model=nova-3&language=ja`（16kHz linear16）による超低遅延 WebSocket ストリーミング（`keyterm` 辞書送信対応）。
+- **AmiVoice API（日本語特化）**: 国産 WebSocket（WRP / `LSB16K`）対応・ログ保存なし（`/v1/nolog/`）切替スイッチ＆`profileWords` 辞書送信付き。
 
 ### 2. RAM 容量に応じた Haas 自動チューニング
 端末の搭載メモリ（`ActivityManager.MemoryInfo.totalMem`）に応じて、Haas モデルの常駐・スレッド設定を自動で最適化します。
@@ -33,9 +33,10 @@
 4つのエンジンどれを使用しても、`InputConnection.commitText()` 直前に必ず以下のローカル後処理を適用します。
 
 1. **固定置換ルール（`applyFixedReplacements`）**
-   - キャッシュ済み単一パス最長一致正規表現により、連鎖置換を防ぎながら専門用語・固有名詞の誤変換を即時補正します。
+   - 漢字読みテーブル（Unicode UCD + Google Mozc 人名読み・6,714漢字）を使った単一パス最長一致＋長音正規化＋5文字以上固有名詞の1音ズレ救済により、オフラインでも専門用語・人名・固有名詞の同音誤変換を即時補正します。
    - 権限不要の Android 標準 SAF（Storage Access Framework）で、`.txt`（`誤表記=>正表記`）・`.csv`（`,`）・`.tsv`（`\t`）・BOM 付き UTF-8 ファイルの **マージ／上書きインポート・エクスポート** に対応。
-   - **業界別プリセット（ビジネス一般／IT・開発／医療・看護／介護・福祉）** をダイアログから選択して既存ルールへ追記可能。
+   - **業界別プリセット（ビジネス一般／IT・開発／医療・看護／介護・福祉）** の重複防止付き追記・削除、および既存ルールの **1タップ重複一括整理** に対応。
+   - 口語の「スペース／すぺーす」を 0ms で全角スペース（`　`）へ変換（「駐車スペース」等の一般名詞は保護）。
 2. **句点ごとの自動改行・空行整形（`formatReadability`）**
    - `なし` / `1行改行（。\n）` / `空行あり（。\n\n・デフォルト）` を選択可能。文末・閉じ括弧直前・既存改行での二重改行を自動防止します。
 
@@ -43,7 +44,7 @@
 - **第2層 AI 整文（任意・デフォルト OFF）**: Gemini API を使ったフィラー除去・言い直し統合・箇条書き化・アプリ別トーン切替（ビジネス／チャット／メモ）・選択テキストへの音声編集モードに対応（詳細仕様: [`SPEC_AQUA_FORMATTER.md`](SPEC_AQUA_FORMATTER.md)）。
 - **ささやき集音モード（全エンジン共通）**: 小声増幅＋息ノイズ低減をキーボード右上の `🤫` ボタンから 1 タップ切替。
 - **マイボイス（Haas 声紋フォーカス・完全オンデバイス）**: 端末内のみで自分の声紋を登録し、周囲の会話やテレビ音を抑えて自分の声を優先認識。
-- **片手向け IME 操作**: ワンタップ／長押し録音、自動録音開始、確定後の元のキーボード（ATOK / Gboard 等）への自動復帰、録音中そのまま検索／改行、`⌫` 左スライド全削除＋`↶ 戻す`。
+- **片手向け IME 操作**: ワンタップ／長押し録音、自動録音開始、録音中の画面スリープ自動防止（追加権限不要）、確定後の元のキーボード（ATOK / Gboard 等）への自動復帰、録音中そのまま検索／改行、`⌫` 左スライド全削除＋`↶ 戻す`。
 
 ---
 
@@ -153,6 +154,7 @@ app/src/main/java/com/example/voicefloat/
   - **[ONNX Runtime](https://github.com/microsoft/onnxruntime)** — **MIT License**
   - **[OkHttp](https://github.com/square/okhttp)** / **AndroidX** — **Apache License 2.0**
   - **[Unicode UCD (Unihan_Readings.txt)](https://www.unicode.org/Public/UCD/latest/ucd/)**（漢字読みテーブル `kanji_readings.tsv` の元データ）— **Unicode-3.0 License**
+  - **[Google Mozc (`single_kanji.tsv`)](https://github.com/google/mozc)**（日本語人名読み・名乗りデータの元データ）— **BSD-3-Clause License**
   - ※ 上記のモデルファイル本体は本リポジトリおよび APK には同梱しておらず、利用者の操作により各配布元から端末へ直接ダウンロードされます。
 - **外部 API（BYOK）について**:
   - Google Gemini API / Deepgram API / AmiVoice API の利用に伴うアカウント登録・API キー管理・利用料金・利用規約の遵守は、すべて利用者ご自身の責任で行ってください。

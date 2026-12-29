@@ -24,6 +24,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
@@ -82,6 +83,7 @@ class VoiceFloatImeService : InputMethodService() {
     private val sessionCounter = AtomicLong(0L)
 
     // UI references
+    private var inputRootView: View? = null
     private var statusPreviewText: TextView? = null
     private var myVoiceBadgeButton: TextView? = null
     private var myVoiceBadgeBg: GradientDrawable? = null
@@ -213,6 +215,7 @@ class VoiceFloatImeService : InputMethodService() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
+        inputRootView = rootContainer
 
         // Pad above Android 15 edge-to-edge / Xiaomi HyperOS bottom IME bar (⌄ and 🌐 icons).
         rootContainer.setOnApplyWindowInsetsListener { view, insets ->
@@ -892,7 +895,8 @@ class VoiceFloatImeService : InputMethodService() {
                 SentencePrefetchPipeline.ChunkFormatter { preprocessedChunk, trailingCtx, onComplete, onError ->
                     val chunkInstruction = PromptTemplates.buildSentenceChunkInstruction(
                         context = collectedContext,
-                        trailingContext = trailingCtx
+                        trailingContext = trailingCtx,
+                        rawText = preprocessedChunk
                     )
                     GeminiPostFormatter.streamFormat(
                         apiKey = apiKeySnapshot,
@@ -1016,9 +1020,15 @@ class VoiceFloatImeService : InputMethodService() {
 
             AsrProvider.AMIVOICE -> {
                 activeHaasSession = false
+                val amivoiceRules = if (collectedContext.isPasswordField || !prefs.enableFixedReplacements) {
+                    emptyMap()
+                } else {
+                    prefs.getParsedReplacementRules()
+                }
                 val client = AmiVoiceAsrClient(
                     appKey = prefs.amivoiceApiKey,
-                    noLog = prefs.amivoiceNoLog
+                    noLog = prefs.amivoiceNoLog,
+                    dictionaryRules = amivoiceRules
                 )
                 activeStreamingClient = client
                 client.start(onPartial = onPartialCb, onFinal = onFinalCb, onError = onErrorCb)
@@ -1027,7 +1037,15 @@ class VoiceFloatImeService : InputMethodService() {
 
             AsrProvider.DEEPGRAM -> {
                 activeHaasSession = false
-                val client = DeepgramAsrClient(apiKey = prefs.deepgramApiKey)
+                val deepgramTerms = if (collectedContext.isPasswordField || !prefs.enableFixedReplacements) {
+                    emptyList()
+                } else {
+                    customDict
+                }
+                val client = DeepgramAsrClient(
+                    apiKey = prefs.deepgramApiKey,
+                    keyterms = deepgramTerms
+                )
                 activeStreamingClient = client
                 client.start(onPartial = onPartialCb, onFinal = onFinalCb, onError = onErrorCb)
                 false
@@ -1357,7 +1375,8 @@ class VoiceFloatImeService : InputMethodService() {
                     val tailInstruction = if (prefixCommittedText.isNotEmpty()) {
                         PromptTemplates.buildSentenceChunkInstruction(
                             context = collectedContext,
-                            trailingContext = plan.trailingContextForTail
+                            trailingContext = plan.trailingContextForTail,
+                            rawText = preprocessedTail
                         )
                     } else {
                         null
@@ -2165,6 +2184,15 @@ class VoiceFloatImeService : InputMethodService() {
 
     private fun updateState(state: State, customMessage: String? = null) {
         currentState = state
+        val keepAwake = state == State.RECORDING || state == State.CONNECTING || state == State.FINALIZING
+        inputRootView?.keepScreenOn = keepAwake
+        window?.window?.let { win ->
+            if (keepAwake) {
+                win.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                win.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
         micButtonBg?.setColor(state.bgColor)
         micButton?.text = state.icon
         statusPreviewText?.text = customMessage ?: state.statusLabel

@@ -555,6 +555,15 @@ object LocalTextFormatter {
     }
 
     /**
+     * Result of deduplicated rule merging for preset/import operations.
+     */
+    data class MergeResult(
+        val mergedText: String,
+        val addedCount: Int,
+        val skippedDuplicateCount: Int
+    )
+
+    /**
      * Merges `incomingRaw` into `existingRaw` (incoming overwrites duplicate keys), returning
      * `(normalizedMergedRulesText, importedRuleCount)`.
      */
@@ -563,6 +572,130 @@ object LocalTextFormatter {
         val incoming = parseRules(incomingRaw)
         merged.putAll(incoming)
         return formatRulesCanonical(merged) to incoming.size
+    }
+
+    /**
+     * Merges `incomingRaw` into `existingRaw` while preventing exact duplicates,
+     * Hiragana/Katakana-equivalent duplicates targeting the same output (e.g. `ライフ=>LIFE`
+     * and `らいふ=>LIFE`), and self-mapping no-op rules (`A=>A`).
+     */
+    fun mergeRulesDeduplicated(existingRaw: String, incomingRaw: String): MergeResult {
+        val existingCleaned = deduplicateRuleMap(parseRules(existingRaw))
+        val incomingCleaned = deduplicateRuleMap(parseRules(incomingRaw))
+
+        val seenNormalized = HashMap<String, String>(existingCleaned.size + incomingCleaned.size)
+        for ((from, to) in existingCleaned) {
+            seenNormalized[normalizedDedupKey(from, to)] = from
+        }
+
+        var added = 0
+        var skipped = 0
+        for ((from, to) in incomingCleaned) {
+            val normKey = normalizedDedupKey(from, to)
+            val existingKey = seenNormalized[normKey]
+            if (existingKey != null || existingCleaned.containsKey(from)) {
+                skipped++
+            } else {
+                existingCleaned[from] = to
+                seenNormalized[normKey] = from
+                added++
+            }
+        }
+        return MergeResult(
+            mergedText = formatRulesCanonical(existingCleaned),
+            addedCount = added,
+            skippedDuplicateCount = skipped
+        )
+    }
+
+    /**
+     * Removes redundant duplicate rules from `rulesRaw`:
+     * - exact duplicate keys
+     * - Hiragana/Katakana-equivalent keys mapping to the exact same target (prefers Hiragana key)
+     * - self-mapping no-op rules (`from == to`)
+     *
+     * Returns `(cleanedCanonicalRulesText, removedCount)`.
+     */
+    fun deduplicateRules(rulesRaw: String): Pair<String, Int> {
+        val rawEntries = parseRawRuleLines(rulesRaw)
+        if (rawEntries.isEmpty()) return "" to 0
+        val cleaned = deduplicateRuleMap(parseRules(rulesRaw))
+        val removed = (rawEntries.size - cleaned.size).coerceAtLeast(0)
+        return formatRulesCanonical(cleaned) to removed
+    }
+
+    /**
+     * Removes rules belonging to `presetRulesRaw` (matching either exact key or
+     * Hiragana/Katakana-equivalent key with the same target). Returns `(updatedText, removedCount)`.
+     */
+    fun removePresetRules(existingRaw: String, presetRulesRaw: String): Pair<String, Int> {
+        val existing = parseRules(existingRaw)
+        val preset = parseRules(presetRulesRaw)
+        if (existing.isEmpty() || preset.isEmpty()) return formatRulesCanonical(existing) to 0
+
+        val presetNormKeys = preset.entries.mapTo(HashSet()) { (k, v) -> normalizedDedupKey(k, v) }
+        var removed = 0
+        val iter = existing.entries.iterator()
+        while (iter.hasNext()) {
+            val (k, v) = iter.next()
+            if (presetNormKeys.contains(normalizedDedupKey(k, v))) {
+                iter.remove()
+                removed++
+            }
+        }
+        return formatRulesCanonical(existing) to removed
+    }
+
+    private fun parseRawRuleLines(rulesRaw: String): List<Pair<String, String>> {
+        val list = ArrayList<Pair<String, String>>()
+        rulesRaw.removePrefix("\uFEFF")
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .forEach { line ->
+                val pair = parseRuleLine(line) ?: return@forEach
+                if (pair.first.isNotEmpty()) {
+                    list.add(pair)
+                }
+            }
+        return list
+    }
+
+    private fun deduplicateRuleMap(parsed: LinkedHashMap<String, String>): LinkedHashMap<String, String> {
+        val result = LinkedHashMap<String, String>(parsed.size)
+        val normToChosenKey = HashMap<String, String>(parsed.size)
+        for ((from, to) in parsed) {
+            if (from == to) continue
+            val normKey = normalizedDedupKey(from, to)
+            val prevKey = normToChosenKey[normKey]
+            if (prevKey == null) {
+                result[from] = to
+                normToChosenKey[normKey] = from
+            } else {
+                // Prefer all-Hiragana key over Katakana equivalent (unified matcher covers both)
+                val prevIsHira = isAllHiragana(prevKey)
+                val currIsHira = isAllHiragana(from)
+                if (!prevIsHira && currIsHira) {
+                    result.remove(prevKey)
+                    result[from] = to
+                    normToChosenKey[normKey] = from
+                }
+            }
+        }
+        return result
+    }
+
+    private fun normalizedDedupKey(from: String, to: String): String {
+        val normFrom = KanjiReadingMatcher.toHiragana(from).lowercase()
+        return "$normFrom\u0000$to"
+    }
+
+    private fun isAllHiragana(text: String): Boolean {
+        if (text.isEmpty()) return false
+        for (c in text) {
+            if (c !in '\u3041'..'\u3096' && c != 'ー') return false
+        }
+        return true
     }
 
     /**

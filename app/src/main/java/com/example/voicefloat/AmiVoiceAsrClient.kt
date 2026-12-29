@@ -2,6 +2,7 @@ package com.example.voicefloat
 
 import android.os.SystemClock
 import android.util.Log
+import com.example.voicefloat.format.KanjiReadingMatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -20,7 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * Protocol flow:
  * 1. Connect to `wss://acp-api.amivoice.com/v1/nolog/` (when `noLog == true`) or `/v1/`.
- * 2. Send text frame `s lsb16k -a-general authorization=<APPKEY> resultUpdatedInterval=300`.
+ * 2. Send text frame `s LSB16K -a-general resultUpdatedInterval=300 [profileWords="..."] authorization=<APPKEY>`.
  * 3. After `s` ack, send audio binary frames prefixed with ASCII `'p'` (0x70) + raw 16kHz PCM16LE.
  * 4. Receive `U <json>` (interim update) and `A <json>` (finalized segment) text events.
  * 5. On `stopAndFinalize()`, send text frame `e`, wait for `e` ack (with safe timeout), emit final text, and close.
@@ -28,7 +29,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 class AmiVoiceAsrClient(
     private val appKey: String,
     private val noLog: Boolean = true,
-    private val engineGrammar: String = DEFAULT_GRAMMAR
+    private val engineGrammar: String = DEFAULT_GRAMMAR,
+    private val dictionaryRules: Map<String, String> = emptyMap()
 ) : StreamingAsrClient {
 
     private val lock = Any()
@@ -42,6 +44,8 @@ class AmiVoiceAsrClient(
     private var released = false
     private var latestInterim = ""
     private var stopRequestedAtMs = 0L
+    private var sentProfileWordsInAttempt = false
+    private var retriedWithoutProfileWords = false
 
     private var onPartialCb: ((String) -> Unit)? = null
     private var onFinalCb: ((String) -> Unit)? = null
@@ -69,29 +73,48 @@ class AmiVoiceAsrClient(
             pendingChunks.clear()
             finalizedSegments.setLength(0)
             latestInterim = ""
+            sentProfileWordsInAttempt = false
+            retriedWithoutProfileWords = false
             onPartialCb = onPartial
             onFinalCb = onFinal
             onErrorCb = onError
             terminalDispatched.set(false)
         }
 
+        connectWebSocket(cleanKey, includeProfileWords = dictionaryRules.isNotEmpty())
+    }
+
+    private fun connectWebSocket(cleanKey: String, includeProfileWords: Boolean) {
+        val profileWords = if (includeProfileWords) formatProfileWords(dictionaryRules) else ""
         val endpoint = buildEndpointUrl(noLog)
-        Log.i(LiveTranscribeClient.PERF_TAG, "AmiVoice connecting: $endpoint (grammar=$engineGrammar)")
+        Log.i(
+            LiveTranscribeClient.PERF_TAG,
+            "AmiVoice connecting: $endpoint (grammar=$engineGrammar, profileWordsChars=${profileWords.length})"
+        )
         val request = Request.Builder().url(endpoint).build()
         val ws = sharedClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.i(LiveTranscribeClient.PERF_TAG, "AmiVoice WS open (HTTP ${response.code}), sending s LSB16K")
-                val startCmd = buildStartCommand(cleanKey, engineGrammar)
+                synchronized(lock) {
+                    if (released || this@AmiVoiceAsrClient.webSocket !== webSocket) return
+                    sentProfileWordsInAttempt = profileWords.isNotEmpty()
+                }
+                Log.i(
+                    LiveTranscribeClient.PERF_TAG,
+                    "AmiVoice WS open (HTTP ${response.code}), sending s LSB16K (profileWords=${profileWords.isNotEmpty()})"
+                )
+                val startCmd = buildStartCommand(cleanKey, engineGrammar, profileWords)
                 webSocket.send(startCmd)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                handleServerTextEvent(webSocket, text)
+                val isActive = synchronized(lock) { !released && this@AmiVoiceAsrClient.webSocket === webSocket }
+                if (!isActive) return
+                handleServerTextEvent(webSocket, text, cleanKey)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 val fallbackText = synchronized(lock) {
-                    if (released) return
+                    if (released || this@AmiVoiceAsrClient.webSocket !== webSocket) return
                     buildCombinedTranscriptLocked()
                 }
                 val codeNote = response?.code?.let { " (HTTP $it)" }.orEmpty()
@@ -109,7 +132,7 @@ class AmiVoiceAsrClient(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 val textSoFar = synchronized(lock) {
-                    if (released) return
+                    if (released || this@AmiVoiceAsrClient.webSocket !== webSocket) return
                     buildCombinedTranscriptLocked()
                 }
                 Log.i(LiveTranscribeClient.PERF_TAG, "AmiVoice WS closed (code=$code, reason=$reason, stopReq=$stopRequested, len=${textSoFar.length})")
@@ -198,7 +221,7 @@ class AmiVoiceAsrClient(
         }
     }
 
-    private fun handleServerTextEvent(ws: WebSocket, message: String) {
+    private fun handleServerTextEvent(ws: WebSocket, message: String, cleanKey: String) {
         if (message.isEmpty()) return
         when (val event = parseServerEvent(message)) {
             is ParsedEvent.StartOk -> {
@@ -222,6 +245,28 @@ class AmiVoiceAsrClient(
             }
 
             is ParsedEvent.StartError -> {
+                val shouldRetryPlain = synchronized(lock) {
+                    if (!released && sentProfileWordsInAttempt && !retriedWithoutProfileWords) {
+                        retriedWithoutProfileWords = true
+                        sentProfileWordsInAttempt = false
+                        webSocket = null
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldRetryPlain) {
+                    Log.w(
+                        LiveTranscribeClient.PERF_TAG,
+                        "AmiVoice start rejected with profileWords (${event.message}), retrying without profileWords"
+                    )
+                    try {
+                        ws.cancel()
+                    } catch (_: Throwable) {
+                    }
+                    connectWebSocket(cleanKey, includeProfileWords = false)
+                    return
+                }
                 Log.w(LiveTranscribeClient.PERF_TAG, "AmiVoice start error: ${event.message}")
                 dispatchError("AmiVoice開始エラー: ${event.message}")
             }
@@ -380,6 +425,8 @@ class AmiVoiceAsrClient(
 
         private const val MAX_PENDING_CHUNKS = 300
         private const val FINALIZE_TIMEOUT_MS = 2500L
+        private const val MAX_PROFILE_WORDS = 150
+        private const val MAX_PROFILE_WORDS_CHARS = 3500
 
         private val sharedClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
@@ -400,9 +447,59 @@ class AmiVoiceAsrClient(
             return if (noLog) ENDPOINT_NOLOG else ENDPOINT_LOGGING
         }
 
-        internal fun buildStartCommand(appKey: String, grammar: String = DEFAULT_GRAMMAR): String {
+        /**
+         * Formats user dictionary rules into AmiVoice WRP `profileWords` syntax:
+         * `written1 spoken1|written2 spoken2` (newest-first, kana readings >= 2 chars,
+         * sanitized so quotes/pipes/spaces can never break the WRP `s` command frame).
+         */
+        internal fun formatProfileWords(
+            rules: Map<String, String>,
+            maxEntries: Int = MAX_PROFILE_WORDS,
+            maxChars: Int = MAX_PROFILE_WORDS_CHARS
+        ): String {
+            if (rules.isEmpty() || maxEntries <= 0 || maxChars <= 0) return ""
+            val seen = HashSet<String>()
+            val sb = StringBuilder()
+            var count = 0
+
+            for ((rawFrom, rawTo) in rules.entries.toList().asReversed()) {
+                val written = rawTo.trim()
+                val spokenRaw = rawFrom.trim()
+                if (written.isEmpty() || spokenRaw.isEmpty() || written == spokenRaw) continue
+                if (!isSafeProfileToken(written)) continue
+                if (!KanjiReadingMatcher.isAllKana(spokenRaw)) continue
+                val spoken = KanjiReadingMatcher.toHiragana(spokenRaw)
+                if (spoken.length < 2 || !isSafeProfileToken(spoken)) continue
+
+                val entry = "$written $spoken"
+                if (!seen.add(entry)) continue
+                val addedLen = if (sb.isEmpty()) entry.length else entry.length + 1
+                if (sb.length + addedLen > maxChars) break
+                if (sb.isNotEmpty()) sb.append('|')
+                sb.append(entry)
+                count++
+                if (count >= maxEntries) break
+            }
+            return sb.toString()
+        }
+
+        private fun isSafeProfileToken(token: String): Boolean {
+            for (c in token) {
+                if (c.isWhitespace() || c == '"' || c == '|' || c == '\\' || c.code < 0x20) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        internal fun buildStartCommand(
+            appKey: String,
+            grammar: String = DEFAULT_GRAMMAR,
+            profileWords: String = ""
+        ): String {
             // AmiVoice WRP requires uppercase codec name `LSB16K`
-            return "s LSB16K $grammar resultUpdatedInterval=300 authorization=${appKey.trim()}"
+            val wordsParam = if (profileWords.isNotBlank()) " profileWords=\"$profileWords\"" else ""
+            return "s LSB16K $grammar resultUpdatedInterval=300$wordsParam authorization=${appKey.trim()}"
         }
 
         internal fun buildAudioBinaryFrame(pcmBytes: ByteArray): ByteArray {

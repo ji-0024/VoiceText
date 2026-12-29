@@ -20,12 +20,13 @@ import java.nio.charset.StandardCharsets
  *
  * False-positive safety guards:
  * - All-kana spans (e.g. Katakana/Hiragana matching a kana rule) are always allowed.
- * - Kanji/digit spans with reading length >= 5 hiragana characters, OR length >= 4 targeting
- *   non-kanji text (Katakana / ASCII / numeric format like `コーカイ` or `2:30`), are matched
- *   by reading (including prolonged vowel `ー` expansion and `30分` <-> `はん`).
- * - Shorter Kanji-target spans (reading length 3..4) are matched ONLY when the span shares
- *   at least one Kanji character with the replacement target, preventing unrelated common
- *   homophones (e.g. 以上 vs 移乗, 正式 vs 清拭, 解除 vs 介助) from ever being falsely replaced.
+ * - Canonical long-vowel normalization (`とーかい` <-> `とうかい` <-> `とおかい`, `せーきゅー` <-> `せいきゅう`)
+ *   runs for ALL readings >= 3 without collapsing into short-vowel words (`とかい`).
+ * - User-registered 3..4 char kana rules are prioritized for homophone kanji spans, while protecting
+ *   a curated list of high-frequency everyday Japanese words (`以上`, `正式`, `解除`, `帰宅`, etc.)
+ *   when the span shares no Kanji with the target.
+ * - Long proper-noun rules (reading length >= 5) also support long-vowel-collapsed matching and
+ *   unambiguous 1-mora fuzzy matching (voicing confusion / 1-kana substitution) in < 0.1ms offline.
  */
 object KanjiReadingMatcher {
 
@@ -34,8 +35,43 @@ object KanjiReadingMatcher {
     private const val MIN_PHONETIC_READING_LEN = 3
     private const val LONG_READING_FREE_MATCH_LEN = 5
     private const val NON_KANJI_TARGET_FREE_MATCH_LEN = 4
-    private const val MAX_DFS_STATES_PER_POS = 256
+    private const val MAX_DFS_STATES_PER_POS = 512
+    private const val MAX_FUZZY_DFS_STATES_PER_POS = 256
     private const val MAX_SPAN_CHARS = 24
+
+    // High-frequency everyday Japanese words protected from 3..4 char kanji-target phonetic
+    // replacement (when sharing 0 kanji with the target) and from 1-mora fuzzy replacement.
+    // Users who want to override one of these explicitly can still register the literal kanji rule.
+    private val COMMON_WORD_PROTECT_SET: Set<String> = setOf(
+        "以上", "以下", "以外", "以後", "以前", "異常", "正式", "解除", "帰宅", "外出",
+        "開始", "終了", "確認", "連絡", "対応", "利用", "予定", "時間", "場所", "状態",
+        "内容", "方法", "場合", "必要", "可能", "問題", "結果", "理由", "意味", "説明",
+        "変更", "追加", "削除", "保存", "設定", "入力", "出力", "送信", "受信", "登録",
+        "完了", "中止", "普通", "一般", "全部", "合計", "最初", "最後", "今回", "次回",
+        "前回", "昨日", "今日", "明日", "午前", "午後", "現在", "最近", "今後", "自然",
+        "当然", "本当", "実際", "直接", "同時", "会社", "仕事", "電話", "部屋", "病院",
+        "施設", "家族", "本人", "担当", "職員", "先生", "移動", "介護", "看護", "医療",
+        "支援", "相談", "訪問", "記録", "報告", "計画", "実施", "評価", "改善", "準備",
+        "整理", "注意", "安全", "安心", "健康", "食事", "入浴", "排泄", "服薬", "睡眠",
+        "運動", "案内", "受付", "会計", "支払", "請求", "契約", "更新", "申請", "承認",
+        "許可", "禁止", "対象", "目的", "条件", "基準", "金額", "人数", "回数", "期間",
+        "期限", "日時", "天気", "体温", "血圧", "体重", "薬局", "医師", "砂糖", "都会",
+        "紹介", "詳細", "症状", "障害", "生活", "成長", "成功", "製品", "清掃", "清潔",
+        "精神", "正常", "絶対", "全体", "全国", "全員", "専門", "選択", "洗濯", "先月",
+        "先週", "先日", "情報", "交換"
+    )
+
+    private val SMALL_LARGE_KANA_MAP: Map<Char, Char> = mapOf(
+        'ゃ' to 'や', 'や' to 'ゃ',
+        'ゅ' to 'ゆ', 'ゆ' to 'ゅ',
+        'ょ' to 'よ', 'よ' to 'ょ',
+        'っ' to 'つ', 'つ' to 'っ',
+        'ぁ' to 'あ', 'あ' to 'ぁ',
+        'ぃ' to 'い', 'い' to 'ぃ',
+        'ぅ' to 'う', 'う' to 'ぅ',
+        'ぇ' to 'え', 'え' to 'ぇ',
+        'ぉ' to 'お', 'お' to 'ぉ'
+    )
 
     data class PhoneticRule(
         val reading: String,
@@ -58,7 +94,9 @@ object KanjiReadingMatcher {
 
     class PhoneticIndex(
         val exactRoot: TrieNode,
+        val normLongRoot: TrieNode?,
         val looseRoot: TrieNode?,
+        val canonicalTargets: Set<String>,
         val maxReadingLen: Int,
         val isEmpty: Boolean
     ) {
@@ -66,7 +104,7 @@ object KanjiReadingMatcher {
             get() = if (isEmpty) 0 else minOf(MAX_SPAN_CHARS, maxReadingLen + 2)
 
         companion object {
-            val EMPTY = PhoneticIndex(TrieNode(), null, 0, true)
+            val EMPTY = PhoneticIndex(TrieNode(), null, null, emptySet(), 0, true)
         }
     }
 
@@ -197,17 +235,21 @@ object KanjiReadingMatcher {
         if (rules.isEmpty()) return PhoneticIndex.EMPTY
 
         val exactRoot = TrieNode()
+        val normLongRoot = TrieNode()
         var looseRoot: TrieNode? = null
+        val canonicalTargets = HashSet<String>(rules.size)
         var maxLen = 0
         var count = 0
 
         for ((from, to) in rules) {
+            if (to.isNotEmpty()) canonicalTargets.add(to)
             if (to.isEmpty() || from == to) continue
             if (!isAllKana(from)) continue
             val reading = toHiragana(from)
             if (reading.length < MIN_PHONETIC_READING_LEN) continue
 
             val expandedReading = expandProlongedSoundMarks(reading)
+            val normLongReading = normalizeLongVowels(reading)
             val targetKanji = extractKanjiSet(to)
             val allowAnyKanji = reading.length >= LONG_READING_FREE_MATCH_LEN ||
                 (reading.length >= NON_KANJI_TARGET_FREE_MATCH_LEN && targetKanji.isEmpty())
@@ -222,10 +264,12 @@ object KanjiReadingMatcher {
             if (expandedReading != reading) {
                 insertIntoTrie(exactRoot, expandedReading, rule)
             }
+            insertIntoTrie(normLongRoot, normLongReading, rule)
             if (reading.length > maxLen) maxLen = reading.length
             count++
 
-            // Long-vowel tolerant index for 5+ mora readings (e.g. こくほうれん <-> こくほれん)
+            // Long-vowel collapsed index for 5+ mora readings (e.g. こくほうれん <-> こくほれん)
+            // Also powers unambiguous 1-mora fuzzy matching for 5+ mora proper nouns.
             if (reading.length >= LONG_READING_FREE_MATCH_LEN) {
                 val collapsed = collapseLongVowels(expandedReading)
                 if (collapsed.length >= 4) {
@@ -240,7 +284,9 @@ object KanjiReadingMatcher {
         } else {
             PhoneticIndex(
                 exactRoot = exactRoot,
+                normLongRoot = normLongRoot,
                 looseRoot = looseRoot,
+                canonicalTargets = canonicalTargets,
                 maxReadingLen = maxLen,
                 isEmpty = false
             )
@@ -326,7 +372,21 @@ object KanjiReadingMatcher {
 
     private class SearchState(
         var bestEnd: Int = -1,
+        var bestScore: Int = Int.MIN_VALUE,
         var bestRule: PhoneticRule? = null,
+        var statesVisited: Int = 0
+    )
+
+    private enum class MatchMode {
+        EXACT,
+        NORM_LONG,
+        LOOSE_COLLAPSED
+    }
+
+    private class FuzzySearchState(
+        var bestEnd: Int = -1,
+        var bestRule: PhoneticRule? = null,
+        var ambiguous: Boolean = false,
         var statesVisited: Int = 0
     )
 
@@ -343,6 +403,8 @@ object KanjiReadingMatcher {
         index: PhoneticIndex
     ): SpanMatch? {
         if (index.isEmpty || start >= endLimit || !isMatchStartChar(text[start])) return null
+
+        // Pass 1: Exact phonetic match
         val exactState = SearchState()
         dfs(
             text = text,
@@ -351,7 +413,7 @@ object KanjiReadingMatcher {
             endLimit = endLimit,
             node = index.exactRoot,
             lastKana = '\u0000',
-            looseLongVowels = false,
+            mode = MatchMode.EXACT,
             state = exactState
         )
         val exactRule = exactState.bestRule
@@ -359,6 +421,28 @@ object KanjiReadingMatcher {
             return SpanMatch(exactState.bestEnd, exactRule)
         }
 
+        // Pass 2: Canonical long-vowel match (all lengths >= 3; e.g. `とーかい` <-> `とうかい` <-> `とおかい`,
+        // `せーきゅー` <-> `せいきゅう`, without falsely collapsing into short-vowel words like `都会`)
+        val normRoot = index.normLongRoot
+        if (normRoot != null) {
+            val normState = SearchState()
+            dfs(
+                text = text,
+                start = start,
+                pos = start,
+                endLimit = endLimit,
+                node = normRoot,
+                lastKana = '\u0000',
+                mode = MatchMode.NORM_LONG,
+                state = normState
+            )
+            val normRule = normState.bestRule
+            if (normRule != null && normState.bestEnd > start) {
+                return SpanMatch(normState.bestEnd, normRule)
+            }
+        }
+
+        // Pass 3: Long-vowel collapsed match for 5+ mora rules (e.g. `こくほれん` <-> `こくほうれん`)
         val looseRoot = index.looseRoot ?: return null
         val looseState = SearchState()
         dfs(
@@ -368,12 +452,35 @@ object KanjiReadingMatcher {
             endLimit = endLimit,
             node = looseRoot,
             lastKana = '\u0000',
-            looseLongVowels = true,
+            mode = MatchMode.LOOSE_COLLAPSED,
             state = looseState
         )
         val looseRule = looseState.bestRule
         if (looseRule != null && looseState.bestEnd > start) {
             return SpanMatch(looseState.bestEnd, looseRule)
+        }
+
+        // Pass 4: Unambiguous 1-mora fuzzy match (voicing confusion / 1-kana substitution)
+        // for 5+ mora proper nouns starting with Kanji or Katakana.
+        val firstCh = text[start]
+        if (isKanji(firstCh) || isKatakanaChar(firstCh)) {
+            val fuzzyState = FuzzySearchState()
+            dfsFuzzy(
+                text = text,
+                start = start,
+                pos = start,
+                endLimit = endLimit,
+                node = looseRoot,
+                trieDepth = 0,
+                lastKana = '\u0000',
+                editsUsed = 0,
+                index = index,
+                state = fuzzyState
+            )
+            val fuzzyRule = fuzzyState.bestRule
+            if (fuzzyRule != null && !fuzzyState.ambiguous && fuzzyState.bestEnd > start) {
+                return SpanMatch(fuzzyState.bestEnd, fuzzyRule)
+            }
         }
         return null
     }
@@ -385,14 +492,16 @@ object KanjiReadingMatcher {
         endLimit: Int,
         node: TrieNode,
         lastKana: Char,
-        looseLongVowels: Boolean,
+        mode: MatchMode,
         state: SearchState
     ) {
-        if (pos > start) {
+        if (pos > start && text[pos - 1] != ' ' && text[pos - 1] != '　') {
             val rule = node.rule
-            if (rule != null && pos > state.bestEnd) {
-                if (isMatchAllowed(text, start, pos, rule)) {
+            if (rule != null && pos >= state.bestEnd && isMatchAllowed(text, start, pos, rule)) {
+                val score = scoreMatch(text, start, pos, rule)
+                if (pos > state.bestEnd || score > state.bestScore) {
                     state.bestEnd = pos
+                    state.bestScore = score
                     state.bestRule = rule
                 }
             }
@@ -403,16 +512,39 @@ object KanjiReadingMatcher {
         if (node.children == null) return
 
         val ch = text[pos]
+        // Allow a single space between surname and given name (e.g. `田中 良久` matching `たなかよしひさ`)
+        if (pos > start && (ch == ' ' || ch == '　') && text[pos - 1] != ' ' && text[pos - 1] != '　') {
+            state.statesVisited++
+            dfs(text, start, pos + 1, endLimit, node, lastKana, mode, state)
+            return
+        }
         if (isKanaChar(ch)) {
             val hira = toHiraganaChar(ch)
-            if (looseLongVowels && (hira == 'ー' || (hira == 'う' && lastKana != '\u0000' && O_U_ROW_KANA.indexOf(lastKana) >= 0))) {
-                state.statesVisited++
-                dfs(text, start, pos + 1, endLimit, node, lastKana, true, state)
-                return
+            when (mode) {
+                MatchMode.LOOSE_COLLAPSED -> {
+                    if (hira == 'ー' || (hira == 'う' && lastKana != '\u0000' && O_U_ROW_KANA.indexOf(lastKana) >= 0)) {
+                        state.statesVisited++
+                        dfs(text, start, pos + 1, endLimit, node, lastKana, mode, state)
+                        return
+                    }
+                    val next = node.getChild(hira) ?: return
+                    state.statesVisited++
+                    dfs(text, start, pos + 1, endLimit, next, hira, mode, state)
+                }
+
+                MatchMode.NORM_LONG -> {
+                    val normCh = if (isLongVowelContinuation(lastKana, hira)) 'ー' else hira
+                    val next = node.getChild(normCh) ?: return
+                    state.statesVisited++
+                    dfs(text, start, pos + 1, endLimit, next, normCh, mode, state)
+                }
+
+                MatchMode.EXACT -> {
+                    val next = node.getChild(hira) ?: return
+                    state.statesVisited++
+                    dfs(text, start, pos + 1, endLimit, next, hira, mode, state)
+                }
             }
-            val next = node.getChild(hira) ?: return
-            state.statesVisited++
-            dfs(text, start, pos + 1, endLimit, next, hira, looseLongVowels, state)
             return
         }
 
@@ -428,17 +560,17 @@ object KanjiReadingMatcher {
                 val hanNode = advanceTrie(node, "はん")
                 if (hanNode != null) {
                     state.statesVisited++
-                    dfs(text, start, numEnd + 1, endLimit, hanNode, 'ん', looseLongVowels, state)
+                    dfs(text, start, numEnd + 1, endLimit, hanNode, 'ん', mode, state)
                 }
             }
             for (rawNumReading in numberToJapaneseReadings(num)) {
                 if (state.statesVisited >= MAX_DFS_STATES_PER_POS) return
-                val reading = if (looseLongVowels) collapseLongVowels(rawNumReading) else rawNumReading
+                val (reading, endKana) = transformReadingForMode(rawNumReading, lastKana, mode)
                 if (reading.isEmpty()) continue
                 val nextNode = advanceTrie(node, reading)
                 if (nextNode != null) {
                     state.statesVisited++
-                    dfs(text, start, numEnd, endLimit, nextNode, reading.last(), looseLongVowels, state)
+                    dfs(text, start, numEnd, endLimit, nextNode, endKana, mode, state)
                 }
             }
             return
@@ -451,7 +583,7 @@ object KanjiReadingMatcher {
             val hanNode = advanceTrie(node, "はん")
             if (hanNode != null) {
                 state.statesVisited++
-                dfs(text, start, pos + 3, endLimit, hanNode, 'ん', looseLongVowels, state)
+                dfs(text, start, pos + 3, endLimit, hanNode, 'ん', mode, state)
             }
         }
 
@@ -460,14 +592,14 @@ object KanjiReadingMatcher {
 
         for (rawReading in readings) {
             if (state.statesVisited >= MAX_DFS_STATES_PER_POS) return
-            val reading = if (looseLongVowels) collapseLongVowels(rawReading) else rawReading
+            val (reading, endKana) = transformReadingForMode(rawReading, lastKana, mode)
             if (reading.isEmpty()) continue
 
             // 1. Direct reading
             val directNode = advanceTrie(node, reading)
             if (directNode != null) {
                 state.statesVisited++
-                dfs(text, start, pos + 1, endLimit, directNode, reading.last(), looseLongVowels, state)
+                dfs(text, start, pos + 1, endLimit, directNode, endKana, mode, state)
             }
 
             // 2. Compound rendaku (voiced/unvoiced first syllable of non-initial kanji)
@@ -479,8 +611,8 @@ object KanjiReadingMatcher {
                         val altNode = advanceTrie(firstChild, reading, 1)
                         if (altNode != null) {
                             state.statesVisited++
-                            val endChar = if (reading.length == 1) altFirst else reading.last()
-                            dfs(text, start, pos + 1, endLimit, altNode, endChar, looseLongVowels, state)
+                            val nextEndKana = if (reading.length == 1) altFirst else endKana
+                            dfs(text, start, pos + 1, endLimit, altNode, nextEndKana, mode, state)
                         }
                     }
                 }
@@ -494,11 +626,231 @@ object KanjiReadingMatcher {
                     val sokuonNode = prefixNode?.getChild('っ')
                     if (sokuonNode != null) {
                         state.statesVisited++
-                        dfs(text, start, pos + 1, endLimit, sokuonNode, 'っ', looseLongVowels, state)
+                        dfs(text, start, pos + 1, endLimit, sokuonNode, 'っ', mode, state)
                     }
                 }
             }
         }
+    }
+
+    private fun transformReadingForMode(
+        rawReading: String,
+        lastKana: Char,
+        mode: MatchMode
+    ): Pair<String, Char> {
+        return when (mode) {
+            MatchMode.EXACT -> {
+                if (rawReading.isEmpty()) "" to lastKana else rawReading to rawReading.last()
+            }
+
+            MatchMode.NORM_LONG -> normalizeLongVowelsWithPrev(rawReading, lastKana)
+            MatchMode.LOOSE_COLLAPSED -> {
+                val c = collapseLongVowels(rawReading)
+                if (c.isEmpty()) "" to lastKana else c to c.last()
+            }
+        }
+    }
+
+    private fun dfsFuzzy(
+        text: String,
+        start: Int,
+        pos: Int,
+        endLimit: Int,
+        node: TrieNode,
+        trieDepth: Int,
+        lastKana: Char,
+        editsUsed: Int,
+        index: PhoneticIndex,
+        state: FuzzySearchState
+    ) {
+        if (pos > start && text[pos - 1] != ' ' && text[pos - 1] != '　') {
+            val rule = node.rule
+            if (rule != null && isFuzzyMatchAllowed(text, start, pos, rule, index)) {
+                if (pos > state.bestEnd) {
+                    state.bestEnd = pos
+                    state.bestRule = rule
+                    state.ambiguous = false
+                } else if (pos == state.bestEnd && state.bestRule?.target != rule.target) {
+                    state.ambiguous = true
+                }
+            }
+        }
+
+        if (pos >= endLimit || pos - start >= MAX_SPAN_CHARS) return
+        if (state.statesVisited >= MAX_FUZZY_DFS_STATES_PER_POS) return
+        if (node.children == null) return
+
+        val ch = text[pos]
+        if (pos > start && (ch == ' ' || ch == '　') && text[pos - 1] != ' ' && text[pos - 1] != '　') {
+            state.statesVisited++
+            dfsFuzzy(text, start, pos + 1, endLimit, node, trieDepth, lastKana, editsUsed, index, state)
+            return
+        }
+
+        if (isKanaChar(ch)) {
+            val hira = toHiraganaChar(ch)
+            if (hira == 'ー' || (hira == 'う' && lastKana != '\u0000' && O_U_ROW_KANA.indexOf(lastKana) >= 0)) {
+                state.statesVisited++
+                dfsFuzzy(text, start, pos + 1, endLimit, node, trieDepth, lastKana, editsUsed, index, state)
+                return
+            }
+            advanceReadingFuzzy(
+                startNode = node,
+                reading = hira.toString(),
+                rIdx = 0,
+                depth = trieDepth,
+                editsUsed = editsUsed,
+                state = state
+            ) { nextNode, nextDepth, nextEdits ->
+                dfsFuzzy(text, start, pos + 1, endLimit, nextNode, nextDepth, hira, nextEdits, index, state)
+            }
+            return
+        }
+
+        if (!isKanji(ch)) return
+
+        val readings = getKanjiReadings()[ch] ?: return
+        val allowRendaku = pos > start
+        for (rawReading in readings) {
+            if (state.statesVisited >= MAX_FUZZY_DFS_STATES_PER_POS) return
+            val collapsed = collapseLongVowels(rawReading)
+            if (collapsed.isEmpty()) continue
+
+            advanceReadingFuzzy(
+                startNode = node,
+                reading = collapsed,
+                rIdx = 0,
+                depth = trieDepth,
+                editsUsed = editsUsed,
+                state = state
+            ) { nextNode, nextDepth, nextEdits ->
+                dfsFuzzy(text, start, pos + 1, endLimit, nextNode, nextDepth, collapsed.last(), nextEdits, index, state)
+            }
+
+            // Free compound rendaku for non-initial kanji (so rendaku doesn't consume the 1-mora fuzzy budget)
+            if (allowRendaku) {
+                val alts = RENDAKU_MAP[collapsed[0]]
+                if (alts != null) {
+                    for (altFirst in alts) {
+                        val firstChild = node.getChild(altFirst) ?: continue
+                        advanceReadingFuzzy(
+                            startNode = firstChild,
+                            reading = collapsed,
+                            rIdx = 1,
+                            depth = trieDepth + 1,
+                            editsUsed = editsUsed,
+                            state = state
+                        ) { nextNode, nextDepth, nextEdits ->
+                            val endChar = if (collapsed.length == 1) altFirst else collapsed.last()
+                            dfsFuzzy(text, start, pos + 1, endLimit, nextNode, nextDepth, endChar, nextEdits, index, state)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun advanceReadingFuzzy(
+        startNode: TrieNode,
+        reading: String,
+        rIdx: Int,
+        depth: Int,
+        editsUsed: Int,
+        state: FuzzySearchState,
+        onReached: (TrieNode, Int, Int) -> Unit
+    ) {
+        if (state.statesVisited >= MAX_FUZZY_DFS_STATES_PER_POS) return
+        if (rIdx >= reading.length) {
+            state.statesVisited++
+            onReached(startNode, depth, editsUsed)
+            return
+        }
+        val children = startNode.children ?: return
+        val c = reading[rIdx]
+
+        // 1. Exact character (cost 0)
+        val exactChild = children[c]
+        if (exactChild != null) {
+            advanceReadingFuzzy(exactChild, reading, rIdx + 1, depth + 1, editsUsed, state, onReached)
+        }
+
+        if (editsUsed >= 1) return
+
+        // 2. Voicing confusion (including depth 0, e.g. 情報会 `じ` <-> `し`, 消防会 `ぼ` <-> `ほ`)
+        val voicingAlts = RENDAKU_MAP[c]
+        if (voicingAlts != null) {
+            for (alt in voicingAlts) {
+                val altChild = children[alt] ?: continue
+                advanceReadingFuzzy(altChild, reading, rIdx + 1, depth + 1, 1, state, onReached)
+            }
+        }
+
+        // 3. Small/large kana confusion (e.g. ゃ <-> や, っ <-> つ)
+        val sizeAlt = SMALL_LARGE_KANA_MAP[c]
+        if (sizeAlt != null) {
+            val sizeChild = children[sizeAlt]
+            if (sizeChild != null) {
+                advanceReadingFuzzy(sizeChild, reading, rIdx + 1, depth + 1, 1, state, onReached)
+            }
+        }
+
+        // 4. Single-mora substitution at depth >= 1 (e.g. 商工会 `こ` <-> `ほ`, 高彦 `こ` <-> `ろ`)
+        if (depth >= 1) {
+            for ((childCh, childNode) in children) {
+                if (state.statesVisited >= MAX_FUZZY_DFS_STATES_PER_POS) return
+                if (childCh == c) continue
+                if (voicingAlts != null && childCh in voicingAlts) continue
+                if (childCh == sizeAlt) continue
+                advanceReadingFuzzy(childNode, reading, rIdx + 1, depth + 1, 1, state, onReached)
+            }
+        }
+    }
+
+    private fun isFuzzyMatchAllowed(
+        text: String,
+        start: Int,
+        end: Int,
+        rule: PhoneticRule,
+        index: PhoneticIndex
+    ): Boolean {
+        val spanLen = end - start
+        if (spanLen < 2) return false
+        if (rule.reading.length < LONG_READING_FREE_MATCH_LEN) return false
+
+        val span = text.substring(start, end)
+        // Never fuzzy-mutate a span that is ALREADY a registered dictionary target or a common everyday word
+        if (span in index.canonicalTargets) return false
+        if (span in COMMON_WORD_PROTECT_SET) return false
+
+        var kanjiCount = 0
+        var katakanaCount = 0
+        for (idx in start until end) {
+            val c = text[idx]
+            if (isKanji(c)) kanjiCount++
+            else if (isKatakanaChar(c)) katakanaCount++
+        }
+        // Require at least 1 Kanji (min 2 chars) OR a 4+ char Katakana compound (avoid plain hiragana grammar)
+        if (kanjiCount == 0 && katakanaCount < 4) return false
+
+        // Keep short-Katakana compound boundary guard
+        if (spanLen <= 4 && isAllKatakanaSlice(text, start, end)) {
+            val prevIsKata = start > 0 && isKatakanaChar(text[start - 1])
+            val nextIsKata = end < text.length && isKatakanaChar(text[end])
+            if (prevIsKata || nextIsKata) return false
+        }
+        return true
+    }
+
+    private fun scoreMatch(text: String, start: Int, end: Int, rule: PhoneticRule): Int {
+        val spanLen = end - start
+        if (spanLen == rule.target.length && text.regionMatches(start, rule.target, 0, spanLen)) {
+            return 10_000 + rule.reading.length * 10
+        }
+        var sharedKanji = 0
+        for (idx in start until end) {
+            if (text[idx] in rule.targetKanji) sharedKanji++
+        }
+        return sharedKanji * 100 + rule.reading.length * 10
     }
 
     private fun isMatchAllowed(text: String, start: Int, end: Int, rule: PhoneticRule): Boolean {
@@ -539,9 +891,18 @@ object KanjiReadingMatcher {
         // Long readings (5+ hiragana) or 4+ non-kanji targets match any homophone kanji/numeric spelling
         if (rule.allowAnyKanjiHomophone) return true
 
-        // Short/medium kanji-target readings (3..4 hiragana) require at least one shared kanji
-        // with the target so unrelated common homophones (以上 vs 移乗, 正式 vs 清拭) stay protected.
-        return sharesKanjiWithTarget
+        // 3-mora kanji-target rules require at least one shared kanji (prevents Mozc nanori flukes
+        // like `巨(おお)+宅(た)` falsely matching `おおた=>太田`, while still matching `大田`->`太田`).
+        if (rule.reading.length <= 3) {
+            return sharesKanjiWithTarget
+        }
+
+        // User-registered 4-mora kanji-target rules are prioritized!
+        // Only protect high-frequency everyday Japanese words (e.g. 以上, 正式, 解除, 帰宅)
+        // when the span shares zero Kanji with the replacement target.
+        if (sharesKanjiWithTarget) return true
+        val span = text.substring(start, end)
+        return span !in COMMON_WORD_PROTECT_SET
     }
 
     private fun isKatakanaChar(c: Char): Boolean {
@@ -715,6 +1076,153 @@ object KanjiReadingMatcher {
             }
         }
         return sb.toString()
+    }
+
+    internal fun normalizeLongVowels(hiragana: String): String {
+        return normalizeLongVowelsWithPrev(hiragana, '\u0000').first
+    }
+
+    private fun normalizeLongVowelsWithPrev(hiragana: String, prevKana: Char): Pair<String, Char> {
+        if (hiragana.isEmpty()) return "" to prevKana
+        val sb = StringBuilder(hiragana.length)
+        var prev = prevKana
+        for (c in hiragana) {
+            val norm = if (isLongVowelContinuation(prev, c)) 'ー' else c
+            sb.append(norm)
+            prev = norm
+        }
+        return sb.toString() to prev
+    }
+
+    private fun isLongVowelContinuation(prev: Char, curr: Char): Boolean {
+        if (prev == '\u0000' || prev == 'ー') return false
+        if (curr == 'ー') return true
+        return when (curr) {
+            'あ' -> A_ROW_KANA.indexOf(prev) >= 0
+            'い' -> I_ROW_KANA.indexOf(prev) >= 0 || E_ROW_KANA.indexOf(prev) >= 0
+            'う' -> U_ROW_KANA.indexOf(prev) >= 0 || O_ROW_KANA.indexOf(prev) >= 0
+            'え' -> E_ROW_KANA.indexOf(prev) >= 0
+            'お' -> O_ROW_KANA.indexOf(prev) >= 0
+            else -> false
+        }
+    }
+
+    /**
+     * Selects the most phonetically/lexically relevant `from=>to` dictionary entries for an utterance
+     * across the ENTIRE user dictionary (no 200-entry cutoff) so Gemini Layer 2 receives exact
+     * reading->target hints even when hundreds of rules are registered, while keeping prompt tokens lean.
+     */
+    fun selectRelevantDictionaryEntries(
+        utterance: String,
+        entries: List<String>,
+        maxEntries: Int = 20,
+        recentBaselineCount: Int = 8
+    ): List<String> {
+        if (entries.isEmpty() || maxEntries <= 0) return emptyList()
+        if (utterance.isBlank()) {
+            return entries.take(maxEntries)
+        }
+        if (entries.size <= recentBaselineCount) {
+            return entries
+        }
+
+        val readingMap = getKanjiReadings()
+        val textBigrams = HashSet<String>(utterance.length * 4)
+        val textChars = HashSet<Char>(utterance.length)
+        val phoneticTokens = ArrayList<List<String>>(utterance.length)
+
+        for (c in utterance) {
+            if (c.isWhitespace()) continue
+            textChars.add(c)
+            when {
+                isKanaChar(c) -> phoneticTokens.add(listOf(toHiraganaChar(c).toString()))
+                isKanji(c) -> {
+                    val r = readingMap[c]
+                    if (r != null && r.isNotEmpty()) {
+                        // Cap per-kanji readings for fast bigram extraction
+                        phoneticTokens.add(r.take(8).map { collapseLongVowels(it) }.distinct())
+                    } else {
+                        phoneticTokens.add(emptyList())
+                    }
+                }
+                else -> phoneticTokens.add(emptyList())
+            }
+        }
+
+        // Collect 2-char bigrams from raw utterance AND phonetic reading combinations across adjacent chars
+        for (i in 0 until utterance.length - 1) {
+            val a = utterance[i]
+            val b = utterance[i + 1]
+            if (!a.isWhitespace() && !b.isWhitespace()) {
+                textBigrams.add("$a$b")
+            }
+        }
+        for (i in phoneticTokens.indices) {
+            val curList = phoneticTokens[i]
+            for (r in curList) {
+                for (k in 0 until r.length - 1) {
+                    textBigrams.add(r.substring(k, k + 2))
+                }
+            }
+            if (i + 1 < phoneticTokens.size) {
+                val nextList = phoneticTokens[i + 1]
+                for (r1 in curList) {
+                    if (r1.isEmpty()) continue
+                    val tail = r1.last()
+                    for (r2 in nextList) {
+                        if (r2.isEmpty()) continue
+                        textBigrams.add("$tail${r2.first()}")
+                    }
+                }
+            }
+        }
+
+        val scored = ArrayList<Pair<Int, Int>>(entries.size)
+        for ((idx, entry) in entries.withIndex()) {
+            val sepIdx = entry.indexOf("=>")
+            val from = if (sepIdx > 0) entry.substring(0, sepIdx) else entry
+            val to = if (sepIdx > 0 && sepIdx + 2 < entry.length) entry.substring(sepIdx + 2) else entry
+            var score = 0
+
+            if (to.length >= 2 && utterance.contains(to, ignoreCase = true)) {
+                score += 20
+            }
+            if (from.length >= 2 && utterance.contains(from, ignoreCase = true)) {
+                score += 20
+            }
+            for (c in to) {
+                if (isKanji(c) && c in textChars) score += 3
+            }
+            val collapsedFrom = collapseLongVowels(toHiragana(from))
+            if (collapsedFrom.length >= 2) {
+                for (k in 0 until collapsedFrom.length - 1) {
+                    if (collapsedFrom.substring(k, k + 2) in textBigrams) {
+                        score += 4
+                    }
+                }
+            }
+            if (score > 0) {
+                scored.add(idx to score)
+            }
+        }
+
+        scored.sortWith(compareByDescending<Pair<Int, Int>> { it.second }.thenBy { it.first })
+
+        val selected = LinkedHashSet<String>(maxEntries)
+        // 1. Include phonetically/lexically relevant rules from the entire dictionary (up to maxEntries)
+        for ((idx, _) in scored) {
+            selected.add(entries[idx])
+            if (selected.size >= maxEntries) break
+        }
+        // 2. Only when few relevant rules matched, pad lightly up to recentBaselineCount so prompt stays lean
+        val fallbackCap = minOf(recentBaselineCount, maxEntries)
+        if (selected.size < fallbackCap) {
+            for (entry in entries) {
+                if (selected.size >= fallbackCap) break
+                selected.add(entry)
+            }
+        }
+        return selected.toList()
     }
 
     internal fun collapseLongVowels(hiragana: String): String {

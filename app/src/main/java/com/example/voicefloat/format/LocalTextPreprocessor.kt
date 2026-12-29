@@ -35,10 +35,18 @@ object LocalTextPreprocessor {
     const val SMART_BYPASS_MAX_CHARS = 35
     const val SMART_BYPASS_PUNCTUATED_MAX_CHARS = 90
     const val MAX_UNPUNCTUATED_RUN_FOR_BYPASS = 40
-    private val SELF_CORRECTION_REGEX = Regex("いや|じゃなくて|じゃなく|間違い|間違え|訂正|やっぱり|やっぱ")
-    private val LIST_ENUMERATION_REGEX = Regex("1つ目|一つ目|2つ目|二つ目|3つ目|三つ目|まず|次に|最後に")
-    private val UNRESOLVED_COMMAND_REGEX = Regex("スペース|かっこ|カッコ|括弧|改行|段落|空行|はてな|びっくり")
+    private val SELF_CORRECTION_REGEX = Regex(
+        "(?:^|[、。\\s])いや[、\\s]?|あ、いや|じゃなくて|じゃなく|間違い|間違え|訂正"
+    )
+    private val LIST_MARKER_REGEX = Regex("1つ目|一つ目|2つ目|二つ目|3つ目|三つ目|まず|次に|最後に")
+    private val EXPLICIT_MULTI_ITEM_REGEX = Regex("2つ目|二つ目|3つ目|三つ目")
+    private val UNRESOLVED_COMMAND_REGEX = Regex("かっこ|カッコ|括弧|改行|段落|空行|はてな|びっくり")
     private val PHONETIC_NUMBER_REGEX = Regex("にじゅう|さんじゅう|よんじゅう|ごじゅう|ろくじゅう|ぱーせんと|パーセント")
+
+    private fun hasRealListEnumeration(text: String): Boolean {
+        if (EXPLICIT_MULTI_ITEM_REGEX.containsMatchIn(text)) return true
+        return LIST_MARKER_REGEX.findAll(text).take(2).count() >= 2
+    }
 
     /**
      * Decides whether a locally-preprocessed utterance still needs a Gemini Layer 2 network call.
@@ -56,7 +64,7 @@ object LocalTextPreprocessor {
         if (context.appTone == AppTone.BUSINESS) return true
         if (preprocessedText.length > SMART_BYPASS_PUNCTUATED_MAX_CHARS) return true
         if (SELF_CORRECTION_REGEX.containsMatchIn(rawText)) return true
-        if (LIST_ENUMERATION_REGEX.containsMatchIn(rawText)) return true
+        if (hasRealListEnumeration(rawText)) return true
         if (UNRESOLVED_COMMAND_REGEX.containsMatchIn(preprocessedText)) return true
         if (PHONETIC_NUMBER_REGEX.containsMatchIn(preprocessedText)) return true
         if (preprocessedText.length > SMART_BYPASS_MAX_CHARS && !hasCleanPunctuation(preprocessedText)) {

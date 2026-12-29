@@ -96,6 +96,19 @@ object VoiceTextFormatter {
         "\\s*全角スペース\\s*(?![をはがのでに])"
     )
 
+    // Bare spoken 「スペース」 / 「すぺーす」 defaults to full-width space 「　」 (0ms local),
+    // while strictly protecting normal compound nouns (駐車スペース / 作業スペース / フリースペース /
+    // スペースキー / スペースシャトル etc.) and grammatical uses followed by particles.
+    private val BARE_SPACE_CMD_REGEX = Regex(
+        "(?<!駐車)(?<!作業)(?<!空き)(?<!共有)(?<!収納)(?<!居住)(?<!生活)(?<!休憩)(?<!喫煙)(?<!授乳)" +
+            "(?<!展示)(?<!販売)(?<!受付)(?<!待合)(?<!事務)(?<!飲食)(?<!フリー)(?<!キッズ)(?<!オープン)" +
+            "(?<!イベント)(?<!ワーク)(?<!オフィス)(?<!パーソナル)(?<!コワーキング)(?<!レンタル)(?<!バック)" +
+            "(?<!サイバー)(?<!メタ)(?<!半角)(?<!全角)" +
+            "[、 \\t　]*(?:スペース|すぺーす)[、 \\t　]*" +
+            "(?!(?:キー|バー|シャトル|シップ|ステーション|コロニー|オペラ|デブリ|グレー|グレイ|マウンテン|" +
+            "インベーダー|レンジャー|ラボ|マン|スーツ|を|は|が|の|で|に|も|へ|から|まで|って|だ|です|的))"
+    )
+
     private val TRAILING_LINE_SPACES_REGEX = Regex("[ \\t]+\\n")
     private val EXCESS_NEWLINES_REGEX = Regex("\\n{3,}")
 
@@ -162,6 +175,7 @@ object VoiceTextFormatter {
         result = SINGLE_NEWLINE_CMD_REGEX.replace(result, "\n")
         result = HALF_SPACE_CMD_REGEX.replace(result, " ")
         result = FULL_SPACE_CMD_REGEX.replace(result, "　")
+        result = BARE_SPACE_CMD_REGEX.replace(result, "　")
         result = inferQuestionMarks(result)
         return normalizeWhitespace(result)
     }

@@ -351,6 +351,12 @@ class AquaFormatterPipelineTest {
             らいふ=>LIFE
             らいふけあ=>ライフケア
             らいふひすとりー=>ライフヒストリー
+            たなかよしひさ=>田中義久
+            さとうかずお=>佐藤和雄
+            すずきまさこ=>鈴木昌子
+            たかはしひろし=>高橋宏
+            なかむらひでこ=>中村秀子
+            やまだたかひろ=>山田貴裕
             ぎじろく=>議事録
             ごえん=>誤嚥
             いじょう=>移乗
@@ -417,6 +423,20 @@ class AquaFormatterPipelineTest {
         assertEquals("LIFE", LocalTextFormatter.applyFixedReplacements("ライフ", rules))
         assertEquals("LIFE", LocalTextFormatter.applyFixedReplacements("らいふ", rules))
 
+        // Japanese personal names (nanori readings + optional space between surname and given name)
+        assertEquals("田中義久", LocalTextFormatter.applyFixedReplacements("田中良久", rules))
+        assertEquals("田中義久", LocalTextFormatter.applyFixedReplacements("田中 良久", rules))
+        assertEquals("田中義久様", LocalTextFormatter.applyFixedReplacements("田中芳久様", rules))
+        assertEquals("佐藤和雄", LocalTextFormatter.applyFixedReplacements("佐藤一夫", rules))
+        assertEquals("佐藤和雄", LocalTextFormatter.applyFixedReplacements("佐藤 和男", rules))
+        assertEquals("鈴木昌子", LocalTextFormatter.applyFixedReplacements("鈴木正子", rules))
+        assertEquals("鈴木昌子", LocalTextFormatter.applyFixedReplacements("鈴木雅子", rules))
+        assertEquals("高橋宏", LocalTextFormatter.applyFixedReplacements("高橋博", rules))
+        assertEquals("高橋宏", LocalTextFormatter.applyFixedReplacements("高橋 浩", rules))
+        assertEquals("中村秀子", LocalTextFormatter.applyFixedReplacements("中村英子", rules))
+        assertEquals("山田貴裕", LocalTextFormatter.applyFixedReplacements("山田高広", rules))
+        assertEquals("山田貴裕", LocalTextFormatter.applyFixedReplacements("山田隆博", rules))
+
         // StreamLayer3Processor must match batch output identically across arbitrary chunk splits
         val sentence = "明日の10時30分にライフケアと勝歩館と山河商事のiadl会議は以上です。ライフを提出し正式に義事録を送ります。"
         val expected = LocalTextFormatter.processLayer3(
@@ -442,5 +462,108 @@ class AquaFormatterPipelineTest {
             sb.append(stream.finish())
             assertEquals("Mismatch at chunkSize=$chunkSize", expected, sb.toString())
         }
+    }
+
+    @Test
+    fun deduplicatesPresetsKanaVariantsAndSelfMappingsCleanly() {
+        val messy = """
+            えーでぃーえる=>ADL
+            エーディーエル=>ADL
+            らいふ=>LIFE
+            ライフ=>LIFE
+            おむつ=>おむつ
+            ぎじろく=>議事録
+            ぎじろく=>議事録
+        """.trimIndent()
+
+        val (cleaned, removed) = LocalTextFormatter.deduplicateRules(messy)
+        assertEquals(4, removed)
+        val parsed = LocalTextFormatter.parseRules(cleaned)
+        assertEquals(3, parsed.size)
+        assertEquals("ADL", parsed["えーでぃーえる"])
+        assertEquals("LIFE", parsed["らいふ"])
+        assertEquals("議事録", parsed["ぎじろく"])
+
+        // Selecting the same industry preset twice must NOT duplicate entries
+        val first = LocalTextFormatter.mergeRulesDeduplicated("", ReplacementPreset.BUSINESS.rulesText)
+        assertTrue(first.addedCount > 0)
+        assertEquals(0, first.skippedDuplicateCount)
+
+        val second = LocalTextFormatter.mergeRulesDeduplicated(first.mergedText, ReplacementPreset.BUSINESS.rulesText)
+        assertEquals(0, second.addedCount)
+        assertEquals(first.addedCount, second.skippedDuplicateCount)
+        assertEquals(first.mergedText, second.mergedText)
+
+        // Removing a preset removes its rules cleanly
+        val (afterRemove, removedPresetCount) = LocalTextFormatter.removePresetRules(
+            existingRaw = second.mergedText,
+            presetRulesRaw = ReplacementPreset.BUSINESS.rulesText
+        )
+        assertEquals(first.addedCount, removedPresetCount)
+        assertTrue(afterRemove.isEmpty())
+    }
+
+    @Test
+    fun prioritizesRegistered3To4CharRulesLongVowelsAndFuzzy1MoraProperNouns() {
+        val rules = """
+            きょたく=>居宅
+            いじょう=>移乗
+            せいしき=>清拭
+            かいじょ=>介助
+            おおた=>太田
+            とーかい=>トーカイ
+            せいきゅうしょ=>請求書
+            しょうほかん=>松保館
+            やまだたかひろ=>山田貴裕
+        """.trimIndent()
+
+        // 1. Registered 4-char Kanji rules now match zero-shared-kanji homophones with priority,
+        //    while everyday protected words (帰宅 / 以上 / 正式 / 解除) stay untouched!
+        assertEquals("居宅支援の件です。", LocalTextFormatter.applyFixedReplacements("巨宅支援の件です。", rules))
+        assertEquals("居宅支援の件です。", LocalTextFormatter.applyFixedReplacements("許託支援の件です。", rules))
+        assertEquals("帰宅します。", LocalTextFormatter.applyFixedReplacements("帰宅します。", rules))
+        assertEquals("以上です。", LocalTextFormatter.applyFixedReplacements("以上です。", rules))
+        assertEquals("正式にお願いします。", LocalTextFormatter.applyFixedReplacements("正式にお願いします。", rules))
+        assertEquals("ロック解除しました。", LocalTextFormatter.applyFixedReplacements("ロック解除しました。", rules))
+
+        // 2. Canonical long-vowel normalization across all lengths >= 3 (without false short-vowel collision)
+        assertEquals("太田様", LocalTextFormatter.applyFixedReplacements("大田様", rules))
+        assertEquals("太田様", LocalTextFormatter.applyFixedReplacements("おーた様", rules))
+        assertEquals("トーカイ", LocalTextFormatter.applyFixedReplacements("東海", rules))
+        assertEquals("都会です。", LocalTextFormatter.applyFixedReplacements("都会です。", rules))
+        assertEquals("請求書を送ります。", LocalTextFormatter.applyFixedReplacements("セーキューショを送ります。", rules))
+
+        // 3. 1-mora fuzzy matching for 5+ mora proper nouns (voicing confusion & 1-kana substitution)
+        assertEquals("松保館に連絡します。", LocalTextFormatter.applyFixedReplacements("商工館に連絡します。", rules))
+        assertEquals("松保館に連絡します。", LocalTextFormatter.applyFixedReplacements("情報館に連絡します。", rules))
+        assertEquals("松保館に連絡します。", LocalTextFormatter.applyFixedReplacements("消防館に連絡します。", rules))
+        assertEquals("山田貴裕様", LocalTextFormatter.applyFixedReplacements("山田高彦様", rules))
+        // Common everyday compound must not be mutated
+        assertEquals("情報交換します。", LocalTextFormatter.applyFixedReplacements("情報交換します。", rules))
+
+        // 4. Ambiguity guard: when two similar targets exist, exact wins & equidistant fuzzy refuses to guess
+        val pairRules = """
+            やまだたかひろ=>山田貴裕
+            やまだたかひこ=>山田高彦
+        """.trimIndent()
+        assertEquals("山田高彦様", LocalTextFormatter.applyFixedReplacements("山田高彦様", pairRules))
+        assertEquals("山田高久様", LocalTextFormatter.applyFixedReplacements("山田高久様", pairRules))
+
+        // 5. Relevant reading=>target dictionary selector retrieves matching rules even beyond 250 entries
+        val largePool = (1..250).map { "だみーごい$it=>ダミー語彙$it" } + "しょうほかん=>松保館"
+        val ctx = CollectedTextContext(
+            appTone = AppTone.DEFAULT,
+            customDictionaryRules = largePool
+        )
+        val instruction = PromptTemplates.buildSystemInstruction(
+            mode = PromptMode.STANDARD,
+            context = ctx,
+            rawText = "明日は商工館に伺います。"
+        )
+        assertTrue(instruction.contains("しょうほかん=>松保館"))
+        // Prompt dictionary must stay lean (<= 20 entries, not dumping 80+ unrelated terms)
+        val dictLine = instruction.substringAfter("# ユーザー辞書").lineSequence().drop(1).firstOrNull().orEmpty()
+        val dictEntryCount = dictLine.split(",").count { it.isNotBlank() }
+        assertTrue("Expected compact prompt dictionary (<= 20), got $dictEntryCount", dictEntryCount in 1..20)
     }
 }
