@@ -517,14 +517,23 @@ class AquaFormatterPipelineTest {
             やまだたかひろ=>山田貴裕
         """.trimIndent()
 
-        // 1. Registered 4-char Kanji rules now match zero-shared-kanji homophones with priority,
-        //    while everyday protected words (帰宅 / 以上 / 正式 / 解除) stay untouched!
+        // 1. Registered 3-4 char Kanji rules match shared-kanji homophones (`巨宅`->`居宅`, `大田`->`太田`),
+        //    while everyday Japanese sentences (`お世話になりました`, `本日は`, `明日の`, `ご確認ください`, `正式な`, `午前中`)
+        //    are NEVER falsely mutated!
         assertEquals("居宅支援の件です。", LocalTextFormatter.applyFixedReplacements("巨宅支援の件です。", rules))
-        assertEquals("居宅支援の件です。", LocalTextFormatter.applyFixedReplacements("許託支援の件です。", rules))
         assertEquals("帰宅します。", LocalTextFormatter.applyFixedReplacements("帰宅します。", rules))
         assertEquals("以上です。", LocalTextFormatter.applyFixedReplacements("以上です。", rules))
         assertEquals("正式にお願いします。", LocalTextFormatter.applyFixedReplacements("正式にお願いします。", rules))
         assertEquals("ロック解除しました。", LocalTextFormatter.applyFixedReplacements("ロック解除しました。", rules))
+        val everydayRules = rules + "\nようかいご=>要介護\nひのは=>日野葉\nあきの=>秋野\nまさよしき=>正良木\nぜんちゅう=>全中\nにちじ=>日次"
+        assertEquals("今年は大変お世話になりました。", LocalTextFormatter.applyFixedReplacements("今年は大変お世話になりました。", everydayRules))
+        assertEquals("本日はよろしくお願いいたします。", LocalTextFormatter.applyFixedReplacements("本日はよろしくお願いいたします。", everydayRules))
+        assertEquals("明日の10時に伺います。", LocalTextFormatter.applyFixedReplacements("明日の10時に伺います。", everydayRules))
+        assertEquals("資料を添付しましたのでご確認ください。", LocalTextFormatter.applyFixedReplacements("資料を添付しましたのでご確認ください。", everydayRules))
+        assertEquals("ご都合の良い日時を教えてください。", LocalTextFormatter.applyFixedReplacements("ご都合の良い日時を教えてください。", everydayRules))
+        assertEquals("正式な書類を提出しました。", LocalTextFormatter.applyFixedReplacements("正式な書類を提出しました。", everydayRules))
+        assertEquals("午前中は事務所にいます。", LocalTextFormatter.applyFixedReplacements("午前中は事務所にいます。", everydayRules))
+        assertEquals("薬を飲んで少し休んでいます。", LocalTextFormatter.applyFixedReplacements("薬を飲んで少し休んでいます。", everydayRules))
 
         // 2. Canonical long-vowel normalization across all lengths >= 3 (without false short-vowel collision)
         assertEquals("太田様", LocalTextFormatter.applyFixedReplacements("大田様", rules))

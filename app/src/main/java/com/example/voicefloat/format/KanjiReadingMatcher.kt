@@ -61,6 +61,11 @@ object KanjiReadingMatcher {
         "先週", "先日", "情報", "交換"
     )
 
+    private val COMMON_KANJI_SUFFIXES: Set<Char> = setOf(
+        '様', '氏', '殿', '君', '宛', '宅', '家', '側', '内', '外', '中', '前', '後',
+        '用', '行', '発', '着', '便', '号', '等', '的', '化', '性', '支', '会'
+    )
+
     private val SMALL_LARGE_KANA_MAP: Map<Char, Char> = mapOf(
         'ゃ' to 'や', 'や' to 'ゃ',
         'ゅ' to 'ゆ', 'ゆ' to 'ゅ',
@@ -814,31 +819,50 @@ object KanjiReadingMatcher {
         index: PhoneticIndex
     ): Boolean {
         val spanLen = end - start
-        if (spanLen < 2) return false
+        if (spanLen < 3) return false
         if (rule.reading.length < LONG_READING_FREE_MATCH_LEN) return false
+        // Require collapsed reading >= 5 morae so 4-mora words like `よかいご` never fuzzy-mutate everyday text
+        if (collapseLongVowels(expandProlongedSoundMarks(rule.reading)).length < LONG_READING_FREE_MATCH_LEN) {
+            return false
+        }
 
         val span = text.substring(start, end)
         // Never fuzzy-mutate a span that is ALREADY a registered dictionary target or a common everyday word
         if (span in index.canonicalTargets) return false
         if (span in COMMON_WORD_PROTECT_SET) return false
 
+        // Never start a fuzzy Kanji span in the middle of a longer Kanji compound
+        if (isKanji(text[start]) && start > 0 && isKanji(text[start - 1])) return false
+
         var kanjiCount = 0
+        var sharedKanjiCount = 0
         var katakanaCount = 0
         for (idx in start until end) {
             val c = text[idx]
-            if (isKanji(c)) kanjiCount++
-            else if (isKatakanaChar(c)) katakanaCount++
+            when {
+                isKanji(c) -> {
+                    kanjiCount++
+                    if (c in rule.targetKanji) sharedKanjiCount++
+                }
+                isKatakanaChar(c) -> katakanaCount++
+                c == ' ' || c == '　' -> Unit
+                // ZERO Hiragana/particles allowed in fuzzy spans (prevents `世話に` -> `要介護`)
+                else -> return false
+            }
         }
-        // Require at least 1 Kanji (min 2 chars) OR a 4+ char Katakana compound (avoid plain hiragana grammar)
-        if (kanjiCount == 0 && katakanaCount < 4) return false
 
-        // Keep short-Katakana compound boundary guard
-        if (spanLen <= 4 && isAllKatakanaSlice(text, start, end)) {
-            val prevIsKata = start > 0 && isKatakanaChar(text[start - 1])
-            val nextIsKata = end < text.length && isKatakanaChar(text[end])
-            if (prevIsKata || nextIsKata) return false
+        if (kanjiCount > 0) {
+            // Kanji fuzzy spans MUST have >= 3 Kanji and share at least 1 Kanji with the target
+            // (e.g. 商工館/情報館/消防館 -> 松保館 shares 館; 山田高彦 -> 山田貴裕 shares 山,田)
+            if (kanjiCount < 3 || sharedKanjiCount < 1) return false
+            return true
         }
-        return true
+
+        // Pure Katakana fuzzy spans require >= 5 Katakana chars and word boundaries
+        if (katakanaCount < 5) return false
+        val prevIsKata = start > 0 && isKatakanaChar(text[start - 1])
+        val nextIsKata = end < text.length && isKatakanaChar(text[end])
+        return !prevIsKata && !nextIsKata
     }
 
     private fun scoreMatch(text: String, start: Int, end: Int, rule: PhoneticRule): Int {
@@ -871,38 +895,81 @@ object KanjiReadingMatcher {
             }
         }
 
-        var hasKanjiOrDigit = false
-        var sharesKanjiWithTarget = false
+        var kanjiCount = 0
+        var digitCount = 0
+        var hiraganaCount = 0
+        var sharedKanjiCount = 0
+        var hasInternalHiragana = false
+        var seenKanji = false
+        var seenHiraganaAfterKanji = false
         for (idx in start until end) {
             val c = text[idx]
-            if (isKanji(c)) {
-                hasKanjiOrDigit = true
-                if (c in rule.targetKanji) {
-                    sharesKanjiWithTarget = true
+            when {
+                isKanji(c) -> {
+                    kanjiCount++
+                    seenKanji = true
+                    if (seenHiraganaAfterKanji) hasInternalHiragana = true
+                    if (c in rule.targetKanji) sharedKanjiCount++
                 }
-            } else if (isDigitChar(c)) {
-                hasKanjiOrDigit = true
+                isDigitChar(c) -> digitCount++
+                c in '\u3041'..'\u3096' -> {
+                    hiraganaCount++
+                    if (seenKanji) seenHiraganaAfterKanji = true
+                }
             }
         }
 
-        // All-kana spans (e.g. Katakana variant of a Hiragana rule) are always safe to normalize
+        val hasKanjiOrDigit = kanjiCount > 0 || digitCount > 0
+        // All-kana spans (e.g. Katakana/Hiragana variant of a kana rule) are always safe to normalize
         if (!hasKanjiOrDigit) return true
 
-        // Long readings (5+ hiragana) or 4+ non-kanji targets match any homophone kanji/numeric spelling
-        if (rule.allowAnyKanjiHomophone) return true
-
-        // 3-mora kanji-target rules require at least one shared kanji (prevents Mozc nanori flukes
-        // like `巨(おお)+宅(た)` falsely matching `おおた=>太田`, while still matching `大田`->`太田`).
-        if (rule.reading.length <= 3) {
-            return sharesKanjiWithTarget
+        // Numeric/time spans (e.g. `10時30分`, `10時半` -> `10:30`)
+        if (digitCount > 0) {
+            return rule.allowAnyKanjiHomophone || sharedKanjiCount > 0
         }
 
-        // User-registered 4-mora kanji-target rules are prioritized!
-        // Only protect high-frequency everyday Japanese words (e.g. 以上, 正式, 解除, 帰宅)
-        // when the span shares zero Kanji with the replacement target.
-        if (sharesKanjiWithTarget) return true
         val span = text.substring(start, end)
-        return span !in COMMON_WORD_PROTECT_SET
+        // Always protect high-frequency everyday Japanese words (`日時`, `正式`, `以上`, `帰宅` etc.)
+        // from phonetic replacement whenever `span != rule.target` (already handled at top).
+        if (span in COMMON_WORD_PROTECT_SET) {
+            return false
+        }
+
+        val targetHasHiragana = rule.target.any { it in '\u3041'..'\u3096' }
+        // Guard against mixed Kanji+Hiragana spans eating particles or okurigana
+        // (`日は`, `日の`, `認くだ`, `世話に`, `良い日`, `少し休`) when targeting a Kanji word:
+        if (hiraganaCount > 0 && !targetHasHiragana) {
+            // Never allow 1-Kanji + Hiragana (`日は`, `日の`, `認くだ`) or internal okurigana (`良い日`, `少し休`)
+            if (kanjiCount < 2 || hasInternalHiragana) return false
+            // Never allow trailing 1-char Hiragana particle (`世話に`, `会議は`, `予定を`)
+            if (hiraganaCount == 1 && text[end - 1] in '\u3041'..'\u3096') return false
+        }
+
+        // Guard against chopping the middle of an existing Kanji compound (`本日`->`日`, `確認`->`認`, `午前中`->`前中`):
+        if (start > 0 && isKanji(text[start]) && isKanji(text[start - 1])) {
+            // Only allow if it's a substantial 3+ Kanji proper noun sharing Kanji (e.g. `株式会社山河商事`)
+            if (kanjiCount < 3 || sharedKanjiCount < 1) return false
+        }
+        if (end < text.length && isKanji(text[end - 1]) && isKanji(text[end])) {
+            val nextCh = text[end]
+            val isCommonSuffix = nextCh in COMMON_KANJI_SUFFIXES
+            if (!isCommonSuffix && sharedKanjiCount == 0 && kanjiCount <= 2) {
+                return false
+            }
+        }
+
+        // 2-Kanji (or 1-Kanji) spans targeting Kanji are the highest false-positive zone because
+        // everyday Japanese 2-Kanji jukugo have dozens of Mozc nanori reading combinations.
+        // Require at least 1 shared Kanji (e.g. `巨宅`->`居宅`, `大田`->`太田`, `誤塩`->`誤嚥`),
+        // while still allowing non-Kanji targets (`東海`->`トーカイ`, `公開`->`コーカイ`) and
+        // 4+ char mixed proper nouns with 2+ trailing kana (`勝歩かん`->`松保館`).
+        if (kanjiCount <= 2 && hiraganaCount < 2 && rule.targetKanji.isNotEmpty()) {
+            return sharedKanjiCount > 0
+        }
+
+        // 3+ Kanji spans with long reading (5+ hiragana) or shared Kanji are safe and high-precision
+        if (rule.allowAnyKanjiHomophone) return true
+        return sharedKanjiCount > 0
     }
 
     private fun isKatakanaChar(c: Char): Boolean {
