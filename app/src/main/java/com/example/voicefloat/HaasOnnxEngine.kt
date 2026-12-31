@@ -60,6 +60,10 @@ class HaasOnnxEngine(
     @Volatile
     private var activeSession: ActiveStreamSession? = null
 
+    @Volatile
+    var lastSessionRejectedBySpeakerGate: Boolean = false
+        private set
+
     fun isLoadedInMemory(): Boolean = HaasRuntimePool.isLoaded()
 
     fun getActiveProviderLabel(): String = HaasRuntimePool.getActiveProviderLabel()
@@ -119,6 +123,7 @@ class HaasOnnxEngine(
 
         val gen = sessionGen.incrementAndGet()
         stepScheduled.set(false)
+        lastSessionRejectedBySpeakerGate = false
         val desiredThreads = prefs.haasNumThreads
         val desiredChunk = prefs.haasStreamChunk
         val desiredRight = prefs.haasStreamRight
@@ -131,6 +136,14 @@ class HaasOnnxEngine(
             null
         }
         val speakerWeight = if (speakerVp != null) prefs.myVoiceFocusStrength else 0f
+        val speakerGateThreshold = if (speakerVp != null &&
+            prefs.enableMyVoiceGate &&
+            HaasModelManager.isSpeakerModelReady(appContext)
+        ) {
+            prefs.myVoiceGateThreshold
+        } else {
+            0f
+        }
 
         val wantLiveCommit = prefs.enableRealtimeLiveCommit
         val wantBackgroundPrefetch = prefs.enableFastStreamingFormat
@@ -148,6 +161,7 @@ class HaasOnnxEngine(
             requestedMode = desiredMode,
             speakerEmbedding = speakerVp,
             speakerWeight = speakerWeight,
+            speakerGateThreshold = speakerGateThreshold,
             onPartial = onPartial,
             onFinal = onFinal,
             onError = onError
@@ -316,6 +330,7 @@ class HaasOnnxEngine(
                     if (activeSession === session) activeSession = null
                 }
                 if (sessionGen.get() == gen) {
+                    lastSessionRejectedBySpeakerGate = finalText.isEmpty() && session.speakerGateRejectedAny
                     session.onFinal(finalText)
                 }
             } catch (e: Throwable) {
@@ -415,6 +430,66 @@ class HaasOnnxEngine(
             return ""
         }
 
+        // On-device ReDimNet2 Speaker Verification Gate:
+        // Reject non-target audio (e.g. TV / other people speaking when user is silent) BEFORE
+        // running the ASR encoder or Gemini post-formatting!
+        var spkDiag = ""
+        val targetVp = session.speakerEmbedding
+        if (targetVp != null &&
+            session.speakerGateThreshold > 0f &&
+            trimmed.size >= SPEAKER_GATE_MIN_SAMPLES
+        ) {
+            val spkSess = HaasRuntimePool.getOrLoadSpeakerSessionLocked(
+                dir = HaasModelManager.getModelDir(appContext),
+                env = env,
+                threads = HaasRuntimePool.loadedThreads.coerceIn(1, 4)
+            )
+            if (spkSess != null) {
+                val tSpk0 = SystemClock.uptimeMillis()
+                val effectiveThreshold = if (prefs.enableWhisperMode) {
+                    (session.speakerGateThreshold - WHISPER_GATE_RELAX).coerceAtLeast(0.38f)
+                } else {
+                    session.speakerGateThreshold
+                }
+                val windows = selectSpeakerGateWindows(trimmed, cfg.sampleRate)
+                var bestSim = Float.NEGATIVE_INFINITY
+                var evalCount = 0
+                for (win in windows) {
+                    if (sessionGen.get() != session.gen) return ""
+                    val emb = runCatching {
+                        HaasVoiceprintManager.extractEmbeddingWithSession(env, spkSess, win)
+                    }.getOrNull()
+                    if (emb != null) {
+                        evalCount++
+                        val sim = HaasVoiceprintManager.cosineSimilarity(emb, targetVp)
+                        if (sim > bestSim) bestSim = sim
+                        if (bestSim >= effectiveThreshold) break
+                    }
+                }
+                val spkMs = SystemClock.uptimeMillis() - tSpk0
+                if (evalCount > 0 && bestSim < effectiveThreshold) {
+                    session.speakerGateRejectedAny = true
+                    Log.i(
+                        TAG,
+                        String.format(
+                            Locale.US,
+                            "Haas speakerGate REJECTED (%s, audio=%.2fs): sim=%.2f < thr=%.2f (spk=%dms, win=%d)",
+                            label,
+                            trimmed.size.toFloat() / cfg.sampleRate.toFloat(),
+                            bestSim,
+                            effectiveThreshold,
+                            spkMs,
+                            evalCount
+                        )
+                    )
+                    return ""
+                }
+                if (evalCount > 0) {
+                    spkDiag = String.format(Locale.US, ", spkSim=%.2f(%dms)", bestSim, spkMs)
+                }
+            }
+        }
+
         val encSess = HaasRuntimePool.getOrLoadEncoderLocked(
             dir = HaasModelManager.getModelDir(appContext),
             env = env,
@@ -508,7 +583,7 @@ class HaasOnnxEngine(
             TAG,
             String.format(
                 Locale.US,
-                "Haas %s(%.2fs->%.2fs): mel=%dms enc=%dms dec=%dms total=%dms (EP=%s, threads=%d, focus=%.2f, len=%d%s)",
+                "Haas %s(%.2fs->%.2fs): mel=%dms enc=%dms dec=%dms total=%dms (EP=%s, threads=%d, focus=%.2f%s, len=%d%s)",
                 label,
                 audioSlice.size.toFloat() / cfg.sampleRate.toFloat(),
                 audioSec,
@@ -519,6 +594,7 @@ class HaasOnnxEngine(
                 HaasRuntimePool.getActiveProviderLabel(),
                 HaasRuntimePool.loadedThreads,
                 session.speakerWeight,
+                spkDiag,
                 sliceText.length,
                 vadInfo
             )
@@ -923,6 +999,7 @@ class HaasOnnxEngine(
         var streamFullEncoder: OrtSession? = null
         var decoderStepSession: OrtSession? = null
         var decoderJointSession: OrtSession? = null
+        var speakerSession: OrtSession? = null
         var loadedThreads: Int = -1
         var loadedUseXnnpack: Boolean = true
         val zeroSpeakerWeight = floatArrayOf(0f)
@@ -1057,11 +1134,56 @@ class HaasOnnxEngine(
             return opts
         }
 
+        fun getOrLoadSpeakerSessionLocked(
+            dir: File,
+            env: OrtEnvironment,
+            threads: Int
+        ): OrtSession? {
+            speakerSession?.let { return it }
+            val file = File(dir, HaasModelManager.SPEAKER_MODEL_SPEC.name)
+            if (!file.isFile || file.length() < HaasModelManager.SPEAKER_MODEL_SPEC.minBytes) {
+                return null
+            }
+            val t0 = SystemClock.uptimeMillis()
+            val clamped = threads.coerceIn(1, 4)
+            if (loadedUseXnnpack) {
+                val xnnOpts = createSessionOptions(threads = clamped, enableXnnpack = true)
+                try {
+                    return env.createSession(file.absolutePath, xnnOpts).also {
+                        speakerSession = it
+                        Log.i(TAG, "Haas speaker.onnx loaded for gate in ${SystemClock.uptimeMillis() - t0}ms (EP=XNNPACK)")
+                    }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "speaker.onnx XNNPACK unavailable, falling back to CPU: ${e.message}")
+                } finally {
+                    xnnOpts.close()
+                }
+            }
+            val opts = createSessionOptions(threads = clamped, enableXnnpack = false)
+            return try {
+                env.createSession(file.absolutePath, opts).also {
+                    speakerSession = it
+                    Log.i(TAG, "Haas speaker.onnx loaded for gate in ${SystemClock.uptimeMillis() - t0}ms (EP=CPU)")
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "Failed to load speaker.onnx for gate: ${e.message}")
+                null
+            } finally {
+                opts.close()
+            }
+        }
+
+        fun closeSpeakerSessionLocked() {
+            runCatching { speakerSession?.close() }
+            speakerSession = null
+        }
+
         fun closeSessionsLocked() {
             runCatching { streamFastEncoder?.close() }
             runCatching { streamFullEncoder?.close() }
             runCatching { decoderStepSession?.close() }
             runCatching { decoderJointSession?.close() }
+            closeSpeakerSessionLocked()
             streamFastEncoder = null
             streamFullEncoder = null
             decoderStepSession = null
@@ -1094,6 +1216,7 @@ class HaasOnnxEngine(
         val requestedMode: String,
         val speakerEmbedding: FloatArray?,
         val speakerWeight: Float,
+        val speakerGateThreshold: Float = 0f,
         val onPartial: (String) -> Unit,
         val onFinal: (String) -> Unit,
         val onError: (String) -> Unit
@@ -1102,6 +1225,8 @@ class HaasOnnxEngine(
         var isConfigBound: Boolean = false
         @Volatile
         var finishing: Boolean = false
+        @Volatile
+        var speakerGateRejectedAny: Boolean = false
         var left: Int = 70
         var chunk: Int = 1
         var right: Int = 6
@@ -1409,31 +1534,63 @@ class HaasOnnxEngine(
         private const val TAG = "HaasOnnxEngine"
 
         fun isSingletonLoaded(): Boolean = HaasRuntimePool.isLoaded()
+
+        fun releaseSpeakerSessionAsync() {
+            HaasRuntimePool.worker.execute {
+                HaasRuntimePool.closeSpeakerSessionLocked()
+            }
+        }
+
         private const val PCM16_INV_SCALE = 1.0f / 32768.0f
         private const val DEFAULT_CONV_RIGHT_PAD = 4
         private const val BATCH_MAX_SINGLE_SEC = 25
         private const val BATCH_CHUNK_SEC = 20
-        private const val PAUSE_MIN_SPEECH_SAMPLES = 16_000 * 11 / 10 // 1.1s minimum speech before pause split
+        private const val SPEAKER_GATE_MIN_SAMPLES = 16_000 * 45 / 100 // 0.45s min for reliable ReDimNet2 voiceprint
+        private const val SPEAKER_GATE_SINGLE_MAX_SEC = 2.4f
+        private const val SPEAKER_GATE_WINDOW_SEC = 1.6f
+        private const val WHISPER_GATE_RELAX = 0.05f
+
+        /**
+         * Selects up to 2 compact representative audio windows for fast (~45ms) ReDimNet2 speaker
+         * verification. On clips <= 3.5s returns the whole trimmed clip; on longer clips returns
+         * two non-overlapping 2.5s windows (from first half & second half) so even if TV played
+         * before the user spoke, the user's segment still passes the gate.
+         */
+        internal fun selectSpeakerGateWindows(audio: FloatArray, sampleRate: Int): List<FloatArray> {
+            val singleMax = (sampleRate * SPEAKER_GATE_SINGLE_MAX_SEC).toInt().coerceAtLeast(1)
+            if (audio.size <= singleMax) {
+                return listOf(audio)
+            }
+            val winLen = (sampleRate * SPEAKER_GATE_WINDOW_SEC).toInt().coerceAtMost(audio.size / 2).coerceAtLeast(1)
+            val firstWin = audio.copyOfRange(0, winLen)
+            val secondStart = (audio.size - winLen).coerceAtLeast(winLen)
+            val secondWin = audio.copyOfRange(secondStart, audio.size)
+            return listOf(firstWin, secondWin)
+        }
+        private const val PAUSE_MIN_SPEECH_SAMPLES = 16_000 * 11 / 10 // 1.1s minimum speech before pause split (explicit live-commit)
         private const val PAUSE_SILENCE_SAMPLES = 16_000 * 50 / 100   // 0.50s breath pause triggers async slice
-        private const val PREFETCH_PAUSE_MIN_SPEECH_SAMPLES = 16_000 * 20 / 10 // 2.0s speech before invisible background prefetch
+        private const val PREFETCH_PAUSE_MIN_SPEECH_SAMPLES = 16_000 * 6       // 6.0s speech before invisible background prefetch (keep short/medium utterances full-context!)
         private const val PREFETCH_PAUSE_SILENCE_SAMPLES = 16_000 * 50 / 100   // 0.50s natural sentence pause for clean prefetch
         private const val PAUSE_GLITCH_MIN_SILENCE_SAMPLES = 16_000 * 18 / 100 // 0.18s into pause before tolerating a single breath glitch
-        private const val PAUSE_LONG_MONOLOGUE_SAMPLES = 16_000 * 7            // 7s continuous speech -> trigger at next 0.30s clause dip
+        private const val PAUSE_LONG_MONOLOGUE_SAMPLES = 16_000 * 8            // 8s continuous speech -> trigger at next 0.30s clause dip
         private const val PAUSE_LONG_MONOLOGUE_SILENCE_SAMPLES = 16_000 * 30 / 100
         private const val PAUSE_NORMAL_RMS_THRESHOLD = 0.012f
         private const val PAUSE_WHISPER_RMS_THRESHOLD = 0.0045f
         private const val SILENCE_FRAME_MS = 20
-        private const val SILENCE_PAD_MS = 180
-        private const val SILENCE_TRAILING_PAD_MS = 220
-        private const val WHISPER_SILENCE_PAD_MS = 260
+        private const val SILENCE_PAD_MS = 220
+        private const val SILENCE_TRAILING_PAD_MS = 350
+        private const val WHISPER_SILENCE_PAD_MS = 350
+        private const val WHISPER_SILENCE_TRAILING_PAD_MS = 400
         private const val SILENCE_RMS_THRESHOLD = 0.0035f
+        private const val SILENCE_MAX_ADAPTIVE_THRESHOLD = 0.015f
         private const val WHISPER_SILENCE_RMS_THRESHOLD = 0.0012f
+        private const val WHISPER_MAX_ADAPTIVE_THRESHOLD = 0.0055f
 
         /**
-         * Adaptively trims leading/trailing room-noise silence (keeping generous padding on both
-         * ends) to shrink Conformer `T^2` self-attention cost without clipping quiet consonants
-         * or whispers. Estimates each utterance's own ambient noise floor (15th percentile RMS)
-         * and ignores isolated 20ms button-tap clicks.
+         * Conservatively trims ONLY true leading/trailing ambient silence (keeping generous
+         * padding on both ends). Uses a strictly capped noise-floor threshold NEVER tied to
+         * speech peak loudness, so a loud burst in the first half can NEVER clip quieter
+         * conversational speech in the second half.
          */
         internal fun trimOuterSilence(
             audio: FloatArray,
@@ -1443,8 +1600,9 @@ class HaasOnnxEngine(
             val frameLen = (sampleRate * SILENCE_FRAME_MS) / 1000
             if (frameLen <= 0 || audio.size < frameLen * 6) return audio
             val baseThreshold = if (whisperMode) WHISPER_SILENCE_RMS_THRESHOLD else SILENCE_RMS_THRESHOLD
+            val maxAdaptive = if (whisperMode) WHISPER_MAX_ADAPTIVE_THRESHOLD else SILENCE_MAX_ADAPTIVE_THRESHOLD
             val leadPadMs = if (whisperMode) WHISPER_SILENCE_PAD_MS else SILENCE_PAD_MS
-            val trailPadMs = if (whisperMode) WHISPER_SILENCE_PAD_MS else SILENCE_TRAILING_PAD_MS
+            val trailPadMs = if (whisperMode) WHISPER_SILENCE_TRAILING_PAD_MS else SILENCE_TRAILING_PAD_MS
             val nFrames = audio.size / frameLen
             val frameRms = FloatArray(nFrames)
             for (f in 0 until nFrames) {
@@ -1458,18 +1616,15 @@ class HaasOnnxEngine(
             }
 
             val sortedRms = frameRms.copyOf().apply { sort() }
-            val noiseFloor = sortedRms[(nFrames * 15) / 100]
+            val noiseFloor = sortedRms[(nFrames * 10) / 100]
             val peakRms = sortedRms[((nFrames * 95) / 100).coerceAtMost(nFrames - 1)]
             if (peakRms < baseThreshold) return FloatArray(0)
 
+            // Strictly bound adaptive threshold to just above ambient floor (capped at 0.015f / 0.0055f)
+            // so a loud first half never raises the cutoff above a quieter second half!
+            val noiseMult = if (whisperMode) 1.5f else 1.7f
             val rmsThreshold = if (peakRms > noiseFloor * 2.2f) {
-                val noiseMult = if (whisperMode) 1.7f else 2.2f
-                val peakFrac = if (whisperMode) 0.06f else 0.10f
-                maxOf(
-                    baseThreshold,
-                    minOf(noiseFloor * noiseMult, peakRms * 0.25f),
-                    peakRms * peakFrac
-                )
+                maxOf(baseThreshold, minOf(noiseFloor * noiseMult, maxAdaptive, peakRms * 0.25f))
             } else {
                 baseThreshold
             }

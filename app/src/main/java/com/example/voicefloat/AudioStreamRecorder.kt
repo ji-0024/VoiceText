@@ -6,6 +6,9 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.NoiseSuppressor
 import android.os.Process
+import android.util.Log
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -25,6 +28,9 @@ class AudioStreamRecorder {
     @Volatile
     private var recordThread: Thread? = null
 
+    @Volatile
+    private var pendingReleaseLatch: CountDownLatch? = null
+
     @SuppressLint("MissingPermission")
     fun start(
         whisperMode: Boolean = false,
@@ -34,6 +40,16 @@ class AudioStreamRecorder {
     ): Boolean {
         if (!isRecording.compareAndSet(false, true)) {
             return true
+        }
+
+        // Wait briefly (0ms normally, <=300ms right after back-to-back stop) for any previous
+        // AudioRecord release to finish so Android 14/15 AudioFlinger never mutes or rejects mic reopen.
+        pendingReleaseLatch?.let { latch ->
+            try {
+                latch.await(300L, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
 
         val minBufferSize = AudioRecord.getMinBufferSize(
@@ -95,6 +111,12 @@ class AudioStreamRecorder {
             audioRecord = recorder
         }
 
+        // Arm the release latch BEFORE starting the recording thread so that even if stop()
+        // returns before recordThread reaches finally, an immediate next start() still awaits
+        // actual AudioRecord.release() completion (closing the Android 14/15 AudioFlinger race).
+        val releaseLatch = CountDownLatch(1)
+        pendingReleaseLatch = releaseLatch
+
         val thread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             try {
@@ -107,6 +129,8 @@ class AudioStreamRecorder {
 
                 val chunkBuffer = ByteArray(CHUNK_SIZE_BYTES)
                 var offset = 0
+                var consecutiveAllZeroChunks = 0
+                var loggedAllZeroWarning = false
 
                 while (isRecording.get()) {
                     val read = recorder.read(
@@ -119,6 +143,22 @@ class AudioStreamRecorder {
                             offset += read
                             if (offset >= CHUNK_SIZE_BYTES) {
                                 val outChunk = chunkBuffer.copyOf(offset)
+                                var anyNonZero = false
+                                for (idx in outChunk.indices) {
+                                    if (outChunk[idx].toInt() != 0) {
+                                        anyNonZero = true
+                                        break
+                                    }
+                                }
+                                if (!anyNonZero) {
+                                    consecutiveAllZeroChunks++
+                                    if (consecutiveAllZeroChunks == 80 && !loggedAllZeroWarning) {
+                                        loggedAllZeroWarning = true
+                                        Log.w(LiveTranscribeClient.PERF_TAG, "AudioStreamRecorder: >=2.0s of pure digital zero PCM (mic muted by OS/focus?)")
+                                    }
+                                } else {
+                                    consecutiveAllZeroChunks = 0
+                                }
                                 whisperProcessor?.processPcm16InPlace(outChunk)
                                 onAudioChunk(outChunk)
                                 offset = 0
@@ -155,28 +195,66 @@ class AudioStreamRecorder {
                         audioRecord = null
                     }
                 }
-                // Release audio hardware asynchronously so finish/audioStreamEnd isn't delayed.
-                Thread({
-                    try {
-                        noiseSuppressor?.release()
-                    } catch (_: Throwable) {
-                    }
-                    try {
-                        if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                            recorder.stop()
+                // Release audio hardware asynchronously so finish/audioStreamEnd isn't delayed,
+                // while signaling `releaseLatch` so any rapid next `start()` awaits clean release.
+                try {
+                    Thread({
+                        try {
+                            try {
+                                noiseSuppressor?.release()
+                            } catch (_: Throwable) {
+                            }
+                            try {
+                                if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                                    recorder.stop()
+                                }
+                            } catch (_: Throwable) {
+                            }
+                            try {
+                                recorder.release()
+                            } catch (_: Throwable) {
+                            }
+                        } finally {
+                            releaseLatch.countDown()
+                            if (pendingReleaseLatch === releaseLatch) {
+                                pendingReleaseLatch = null
+                            }
                         }
-                    } catch (_: Throwable) {
+                    }, "VoiceFloat-AudioRelease").apply { isDaemon = true }.start()
+                } catch (_: Throwable) {
+                    releaseLatch.countDown()
+                    if (pendingReleaseLatch === releaseLatch) {
+                        pendingReleaseLatch = null
                     }
-                    try {
-                        recorder.release()
-                    } catch (_: Throwable) {
-                    }
-                }, "VoiceFloat-AudioRelease").apply { isDaemon = true }.start()
+                }
             }
         }, "VoiceFloat-AudioRecord")
 
         recordThread = thread
-        thread.start()
+        try {
+            thread.start()
+        } catch (t: Throwable) {
+            isRecording.set(false)
+            synchronized(recordLock) {
+                if (audioRecord === recorder) {
+                    audioRecord = null
+                }
+            }
+            try {
+                noiseSuppressor?.release()
+            } catch (_: Throwable) {
+            }
+            try {
+                recorder.release()
+            } catch (_: Throwable) {
+            }
+            releaseLatch.countDown()
+            if (pendingReleaseLatch === releaseLatch) {
+                pendingReleaseLatch = null
+            }
+            onError("録音スレッドの開始に失敗しました: ${t.message}")
+            return false
+        }
         return true
     }
 

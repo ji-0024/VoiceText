@@ -130,9 +130,12 @@ object HaasVoiceprintManager {
                     return@Thread
                 }
 
+                val trimmed = HaasOnnxEngine.trimOuterSilence(floats, SAMPLE_RATE, whisperMode = false)
+                val enrollAudio = if (trimmed.size >= (SAMPLE_RATE * 8 / 10)) trimmed else floats
+
                 val embedding = runSpeakerModelBlocking(
                     modelFile = HaasModelManager.getSpeakerModelFile(appCtx),
-                    audio = floats,
+                    audio = enrollAudio,
                     threads = threads.coerceIn(1, 4)
                 )
                 val normalized = normalizeUnitVector(embedding, EMBEDDING_DIM)
@@ -140,7 +143,8 @@ object HaasVoiceprintManager {
 
                 saveVoiceprint(appCtx, normalized)
                 val elapsedMs = SystemClock.uptimeMillis() - t0
-                Log.i(TAG, "Enrolled My Voice voiceprint in ${elapsedMs}ms (audio=${durationSec}s, rms=$rms)")
+                val usedSec = enrollAudio.size.toFloat() / SAMPLE_RATE.toFloat()
+                Log.i(TAG, "Enrolled My Voice voiceprint in ${elapsedMs}ms (audio=${durationSec}s, trimmed=${usedSec}s, rms=$rms)")
                 onSuccess(durationSec, elapsedMs)
             } catch (e: Throwable) {
                 Log.e(TAG, "Voiceprint enrollment failed", e)
@@ -149,6 +153,47 @@ object HaasVoiceprintManager {
         }, "HaasVoiceprintEnroll")
         worker.isDaemon = true
         worker.start()
+    }
+
+    /**
+     * Runs an already-loaded `speaker.onnx` session on 16kHz float audio and returns a
+     * unit-normalized 192-dim speaker embedding (or `null` if extraction fails).
+     */
+    fun extractEmbeddingWithSession(
+        env: OrtEnvironment,
+        sess: OrtSession,
+        audio: FloatArray
+    ): FloatArray? {
+        if (audio.isEmpty()) return null
+        val audioTensor = OnnxTensor.createTensor(
+            env,
+            FloatBuffer.wrap(audio),
+            longArrayOf(1L, audio.size.toLong())
+        )
+        audioTensor.use { tensor ->
+            sess.run(mapOf("audio" to tensor)).use { result ->
+                val outTensor = result[0] as OnnxTensor
+                val outBuf = outTensor.floatBuffer
+                val out = FloatArray(EMBEDDING_DIM)
+                if (outBuf.remaining() < EMBEDDING_DIM) {
+                    throw IllegalStateException("Unexpected voiceprint size: ${outBuf.remaining()}")
+                }
+                outBuf.get(out, 0, EMBEDDING_DIM)
+                return normalizeUnitVector(out, EMBEDDING_DIM)
+            }
+        }
+    }
+
+    /**
+     * Cosine similarity in `[-1.0, 1.0]` between two unit-normalized speaker voiceprint vectors.
+     */
+    fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
+        if (a.size != b.size || a.isEmpty()) return 0f
+        var dot = 0.0
+        for (i in a.indices) {
+            dot += a[i].toDouble() * b[i].toDouble()
+        }
+        return dot.toFloat().coerceIn(-1f, 1f)
     }
 
     private fun runSpeakerModelBlocking(
@@ -168,23 +213,8 @@ object HaasVoiceprintManager {
             opts.close()
         }
         session.use { sess ->
-            val audioTensor = OnnxTensor.createTensor(
-                env,
-                FloatBuffer.wrap(audio),
-                longArrayOf(1L, audio.size.toLong())
-            )
-            audioTensor.use { tensor ->
-                sess.run(mapOf("audio" to tensor)).use { result ->
-                    val outTensor = result[0] as OnnxTensor
-                    val outBuf = outTensor.floatBuffer
-                    val out = FloatArray(EMBEDDING_DIM)
-                    if (outBuf.remaining() < EMBEDDING_DIM) {
-                        throw IllegalStateException("Unexpected voiceprint size: ${outBuf.remaining()}")
-                    }
-                    outBuf.get(out, 0, EMBEDDING_DIM)
-                    return out
-                }
-            }
+            return extractEmbeddingWithSession(env, sess, audio)
+                ?: throw IllegalStateException("声紋ベクトルの正規化に失敗しました")
         }
     }
 

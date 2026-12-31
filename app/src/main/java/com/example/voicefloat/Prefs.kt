@@ -282,6 +282,15 @@ class Prefs(context: Context) {
             prefs.edit().putBoolean(KEY_ENABLE_REALTIME_LIVE_COMMIT, value).apply()
         }
 
+    var enableSmartShortBypass: Boolean
+        get() = prefs.getBoolean(
+            KEY_ENABLE_SMART_SHORT_BYPASS,
+            DEFAULT_ENABLE_SMART_SHORT_BYPASS
+        )
+        set(value) {
+            prefs.edit().putBoolean(KEY_ENABLE_SMART_SHORT_BYPASS, value).apply()
+        }
+
     var promptMode: PromptMode
         get() = PromptMode.fromPrefValue(
             prefs.getString(KEY_PROMPT_MODE, DEFAULT_PROMPT_MODE.prefValue)
@@ -371,6 +380,19 @@ class Prefs(context: Context) {
             .coerceIn(0.1f, 1.0f)
         set(value) {
             prefs.edit().putFloat(KEY_MY_VOICE_FOCUS_STRENGTH, value.coerceIn(0.1f, 1.0f)).apply()
+        }
+
+    var enableMyVoiceGate: Boolean
+        get() = prefs.getBoolean(KEY_ENABLE_MY_VOICE_GATE, DEFAULT_ENABLE_MY_VOICE_GATE)
+        set(value) {
+            prefs.edit().putBoolean(KEY_ENABLE_MY_VOICE_GATE, value).apply()
+        }
+
+    var myVoiceGateThreshold: Float
+        get() = prefs.getFloat(KEY_MY_VOICE_GATE_THRESHOLD, DEFAULT_MY_VOICE_GATE_THRESHOLD)
+            .coerceIn(0.25f, 0.85f)
+        set(value) {
+            prefs.edit().putFloat(KEY_MY_VOICE_GATE_THRESHOLD, value.coerceIn(0.25f, 0.85f)).apply()
         }
 
     var imeAutoStartRecording: Boolean
@@ -557,6 +579,7 @@ class Prefs(context: Context) {
         const val KEY_POST_FORMAT_WITH_GEMINI = "post_format_with_gemini"
         const val KEY_ENABLE_FAST_STREAMING_FORMAT = "enable_fast_streaming_format"
         const val KEY_ENABLE_REALTIME_LIVE_COMMIT = "enable_realtime_live_commit"
+        const val KEY_ENABLE_SMART_SHORT_BYPASS = "enable_smart_short_bypass"
         const val KEY_PROMPT_MODE = "prompt_mode"
         const val KEY_ENABLE_CONTEXT_BEFORE_CURSOR = "enable_context_before_cursor"
         const val KEY_ENABLE_AUTO_APP_TONE = "enable_auto_app_tone"
@@ -567,10 +590,13 @@ class Prefs(context: Context) {
         const val KEY_WHISPER_BOOST_LEVEL = "whisper_boost_level"
         const val KEY_ENABLE_MY_VOICE_FOCUS = "enable_my_voice_focus"
         const val KEY_MY_VOICE_FOCUS_STRENGTH = "my_voice_focus_strength"
+        const val KEY_ENABLE_MY_VOICE_GATE = "enable_my_voice_gate"
+        const val KEY_MY_VOICE_GATE_THRESHOLD = "my_voice_gate_threshold_v2"
 
         const val DEFAULT_POST_FORMAT_WITH_GEMINI = false
         const val DEFAULT_ENABLE_FAST_STREAMING_FORMAT = true
         const val DEFAULT_ENABLE_REALTIME_LIVE_COMMIT = false
+        const val DEFAULT_ENABLE_SMART_SHORT_BYPASS = false
         val DEFAULT_PROMPT_MODE = PromptMode.STANDARD
         const val DEFAULT_ENABLE_CONTEXT_BEFORE_CURSOR = true
         const val DEFAULT_ENABLE_AUTO_APP_TONE = true
@@ -583,6 +609,11 @@ class Prefs(context: Context) {
         const val MY_VOICE_STRENGTH_LIGHT = 0.55f
         const val MY_VOICE_STRENGTH_MEDIUM = 0.80f
         const val MY_VOICE_STRENGTH_MAX = 1.0f
+        const val DEFAULT_ENABLE_MY_VOICE_GATE = true
+        const val DEFAULT_MY_VOICE_GATE_THRESHOLD = 0.55f
+        const val MY_VOICE_GATE_LOOSE = 0.45f
+        const val MY_VOICE_GATE_STANDARD = 0.55f
+        const val MY_VOICE_GATE_STRICT = 0.65f
         const val KEY_IME_AUTO_START_RECORDING = "ime_auto_start_recording"
         const val KEY_IME_AUTO_RETURN_TO_PREVIOUS = "ime_auto_return_to_previous"
         const val KEY_LAST_TRANSCRIPT = "last_transcript"

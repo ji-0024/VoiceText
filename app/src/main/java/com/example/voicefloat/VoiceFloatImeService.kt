@@ -85,6 +85,8 @@ class VoiceFloatImeService : InputMethodService() {
     // UI references
     private var inputRootView: View? = null
     private var statusPreviewText: TextView? = null
+    private var aiFormatBadgeButton: TextView? = null
+    private var aiFormatBadgeBg: GradientDrawable? = null
     private var myVoiceBadgeButton: TextView? = null
     private var myVoiceBadgeBg: GradientDrawable? = null
     private var whisperBadgeButton: TextView? = null
@@ -274,6 +276,37 @@ class VoiceFloatImeService : InputMethodService() {
         statusPreviewText = preview
         topRow.addView(preview)
 
+        val aiBadgeBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpToPx(12).toFloat()
+            setColor(Color.parseColor("#2E3038"))
+        }
+        aiFormatBadgeBg = aiBadgeBg
+        val aiBtn = TextView(this).apply {
+            background = aiBadgeBg
+            text = "✨"
+            setTextColor(Color.parseColor("#B0BEC5"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            gravity = Gravity.CENTER
+            setPadding(dpToPx(7), dpToPx(6), dpToPx(7), dpToPx(6))
+            contentDescription = "AI整文のオンオフを切り替え"
+            visibility = View.GONE
+            setOnClickListener {
+                vibrateShort()
+                toggleAiFormatFromKeyboard()
+            }
+        }
+        aiFormatBadgeButton = aiBtn
+        topRow.addView(
+            aiBtn,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dpToPx(4)
+            }
+        )
+
         val mvBadgeBg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dpToPx(12).toFloat()
@@ -286,7 +319,7 @@ class VoiceFloatImeService : InputMethodService() {
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             gravity = Gravity.CENTER
-            setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
+            setPadding(dpToPx(7), dpToPx(6), dpToPx(7), dpToPx(6))
             contentDescription = "マイボイス（声紋フォーカス）を切り替え"
             visibility = View.GONE
             setOnClickListener {
@@ -301,7 +334,7 @@ class VoiceFloatImeService : InputMethodService() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginStart = dpToPx(6)
+                marginStart = dpToPx(4)
             }
         )
 
@@ -317,7 +350,7 @@ class VoiceFloatImeService : InputMethodService() {
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             gravity = Gravity.CENTER
-            setPadding(dpToPx(9), dpToPx(6), dpToPx(9), dpToPx(6))
+            setPadding(dpToPx(7), dpToPx(6), dpToPx(7), dpToPx(6))
             contentDescription = "ささやき集音モードを切り替え"
             setOnClickListener {
                 vibrateShort()
@@ -331,7 +364,7 @@ class VoiceFloatImeService : InputMethodService() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginStart = dpToPx(6)
+                marginStart = dpToPx(4)
             }
         )
 
@@ -347,7 +380,7 @@ class VoiceFloatImeService : InputMethodService() {
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             gravity = Gravity.CENTER
-            setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6))
+            setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
             contentDescription = "音声認識エンジンを切り替え"
             setOnClickListener {
                 vibrateShort()
@@ -361,12 +394,12 @@ class VoiceFloatImeService : InputMethodService() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginStart = dpToPx(6)
+                marginStart = dpToPx(4)
             }
         )
 
         val settingsBtn = makePillButton("⚙", "#2E3038", "#CCCCCC").apply {
-            setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6))
+            setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
             contentDescription = "VoiceText 設定を開く"
             setOnClickListener { openSettingsActivity() }
         }
@@ -376,7 +409,7 @@ class VoiceFloatImeService : InputMethodService() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginStart = dpToPx(8)
+                marginStart = dpToPx(4)
             }
         )
         root.addView(topRow)
@@ -545,6 +578,7 @@ class VoiceFloatImeService : InputMethodService() {
         )
 
         updateState(State.IDLE)
+        updateAiFormatBadgeUi()
         updateMyVoiceBadgeUi()
         updateWhisperBadgeUi()
         updateEngineBadgeUi()
@@ -563,6 +597,7 @@ class VoiceFloatImeService : InputMethodService() {
             lastDeletedAllText = null
             updateUndoAvailability()
         }
+        updateAiFormatBadgeUi()
         updateMyVoiceBadgeUi()
         updateWhisperBadgeUi()
         updateEngineBadgeUi()
@@ -572,21 +607,35 @@ class VoiceFloatImeService : InputMethodService() {
         pendingAutoStartRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingAutoStartRunnable = null
 
-        // Automatically start listening right after the keyboard frame draws (1-frame post)
-        // so switching from ATOK -> VoiceText feels instantaneous with zero AudioRecord UI stall.
-        if (!restarting &&
-            prefs.imeAutoStartRecording &&
-            currentState == State.IDLE &&
+        // Automatically start listening when VoiceText opens (even when chat apps like LINE
+        // pass `restarting = true` or right after a previous `DONE` state), with a short retry
+        // while the keyboard slide-up animation settles so recording starts reliably every time.
+        if (prefs.imeAutoStartRecording &&
+            (currentState == State.IDLE || currentState == State.DONE) &&
             info != null &&
             info.inputType != InputType.TYPE_NULL &&
             !isPasswordInputType(info.inputType) &&
             isProviderReady(prefs.asrProvider) &&
             hasAudioPermission()
         ) {
-            val startTask = Runnable {
-                pendingAutoStartRunnable = null
-                if (isInputViewShown && currentState == State.IDLE) {
-                    startRecordingSession()
+            var attempts = 0
+            val startTask = object : Runnable {
+                override fun run() {
+                    if (pendingAutoStartRunnable !== this) return
+                    val canStartState = currentState == State.IDLE || currentState == State.DONE
+                    if (!canStartState) {
+                        pendingAutoStartRunnable = null
+                        return
+                    }
+                    if (isInputViewShown) {
+                        pendingAutoStartRunnable = null
+                        startRecordingSession()
+                    } else if (attempts < 4) {
+                        attempts++
+                        mainHandler.postDelayed(this, 45L)
+                    } else {
+                        pendingAutoStartRunnable = null
+                    }
                 }
             }
             pendingAutoStartRunnable = startTask
@@ -705,6 +754,56 @@ class VoiceFloatImeService : InputMethodService() {
         }
     }
 
+    private fun isAiFormatEnabledForCurrentProvider(): Boolean {
+        return when (prefs.asrProvider) {
+            AsrProvider.HAAS_OFFLINE -> prefs.postFormatWithGemini
+            else -> prefs.enablePostFormat
+        }
+    }
+
+    private fun updateAiFormatBadgeUi() {
+        val btn = aiFormatBadgeButton ?: return
+        if (prefs.apiKey.isBlank()) {
+            btn.visibility = View.GONE
+            return
+        }
+        btn.visibility = View.VISIBLE
+        val enabled = isAiFormatEnabledForCurrentProvider()
+        btn.text = if (enabled) "✨AI" else "✨"
+        btn.setTextColor(if (enabled) Color.WHITE else Color.parseColor("#B0BEC5"))
+        aiFormatBadgeBg?.setColor(
+            if (enabled) Color.parseColor("#7B1FA2") else Color.parseColor("#2E3038")
+        )
+    }
+
+    private fun toggleAiFormatFromKeyboard() {
+        if (prefs.apiKey.isBlank()) {
+            Toast.makeText(this, "AI整文には設定画面でGemini APIキーを入力してください", Toast.LENGTH_SHORT).show()
+            openSettingsActivity()
+            return
+        }
+        val nextEnabled = !isAiFormatEnabledForCurrentProvider()
+        if (prefs.asrProvider == AsrProvider.HAAS_OFFLINE) {
+            prefs.postFormatWithGemini = nextEnabled
+        } else {
+            prefs.enablePostFormat = nextEnabled
+        }
+        if (nextEnabled) {
+            GeminiPostFormatter.prewarmConnection(prefs.apiKey, prefs.formatModelName)
+        }
+        updateAiFormatBadgeUi()
+        val label = if (nextEnabled) {
+            "✨ AI整文 ON（文脈誤変換補正あり）"
+        } else {
+            "⚡ オフライン最速（AI整文 OFF・0.2秒確定）"
+        }
+        if (currentState == State.RECORDING || currentState == State.CONNECTING) {
+            statusPreviewText?.text = label
+        } else {
+            updateState(State.IDLE, customMessage = label)
+        }
+    }
+
     private fun updateMyVoiceBadgeUi() {
         val isHaas = prefs.asrProvider == AsrProvider.HAAS_OFFLINE
         val enrolled = HaasVoiceprintManager.hasVoiceprint(this)
@@ -807,6 +906,7 @@ class VoiceFloatImeService : InputMethodService() {
 
         cancelActiveSession()
         prefs.asrProvider = nextReady
+        updateAiFormatBadgeUi()
         updateMyVoiceBadgeUi()
         updateEngineBadgeUi()
         prepareSelectedEngine()
@@ -891,8 +991,10 @@ class VoiceFloatImeService : InputMethodService() {
             val fixedRulesSnapshot = prefs.effectiveFixedReplacementRules
             val lineBreakSnapshot = prefs.lineBreakMode
 
-            val chunkFormatter = if (aiFormattingEligible) {
-                SentencePrefetchPipeline.ChunkFormatter { preprocessedChunk, trailingCtx, onComplete, onError ->
+            val chunkFormatter = SentencePrefetchPipeline.ChunkFormatter { preprocessedChunk, trailingCtx, onComplete, onError ->
+                // Check live preference per chunk so toggling ✨ / ✨AI mid-recording takes effect immediately
+                val useAiNow = GeminiPostFormatter.shouldRunAiFormatting(prefs, provider.id, collectedContext)
+                if (useAiNow) {
                     val chunkInstruction = PromptTemplates.buildSentenceChunkInstruction(
                         context = collectedContext,
                         trailingContext = trailingCtx,
@@ -906,24 +1008,36 @@ class VoiceFloatImeService : InputMethodService() {
                         context = collectedContext,
                         systemInstructionOverride = chunkInstruction,
                         onDelta = {},
-                        onComplete = onComplete,
+                        onComplete = { formatted ->
+                            onComplete(
+                                LocalTextPreprocessor.restoreIntentionalFullWidthSpaces(
+                                    preprocessedInput = preprocessedChunk,
+                                    formattedOutput = formatted
+                                )
+                            )
+                        },
                         onError = onError
                     )
-                }
-            } else {
-                // 0ms pure-offline pass-through formatter (for Haas offline live commit!)
-                SentencePrefetchPipeline.ChunkFormatter { preprocessedChunk, _, onComplete, _ ->
+                } else {
+                    // 0ms pure-offline pass-through formatter (for Haas offline live commit!)
                     val basic = VoiceTextFormatter.applyBasicCommands(preprocessedChunk)
                     onComplete(basic)
                     FormatStreamHandle()
                 }
             }
 
+            var createdPipeline: SentencePrefetchPipeline? = null
             val liveReadyCallback: ((Int, String) -> Unit)? = if (enableLiveCommit) {
                 { chunkIndex, formattedChunk ->
                     mainHandler.post {
                         if (sessionCounter.get() != sessionId) return@post
-                        if (currentState != State.RECORDING && currentState != State.CONNECTING) return@post
+                        if (createdPipeline?.isCanceled() == true) return@post
+                        if (currentState != State.RECORDING &&
+                            currentState != State.CONNECTING &&
+                            currentState != State.FINALIZING
+                        ) {
+                            return@post
+                        }
                         commitLiveSentenceChunk(
                             chunkIndex = chunkIndex,
                             rawFormattedChunk = formattedChunk,
@@ -944,6 +1058,7 @@ class VoiceFloatImeService : InputMethodService() {
                 formatter = chunkFormatter,
                 onOrderedChunkReady = liveReadyCallback
             )
+            createdPipeline = pipeline
             activeSentencePipeline = pipeline
             if (!isHaasBatchPause) {
                 // Haas batch pause mode already performs audio VAD silence splitting inside HaasOnnxEngine
@@ -1219,7 +1334,12 @@ class VoiceFloatImeService : InputMethodService() {
                 }
 
                 else -> {
-                    updateState(State.IDLE, customMessage = "音声が認識されませんでした")
+                    val emptyMsg = if (haasEngine.lastSessionRejectedBySpeakerGate) {
+                        "👤 登録声紋と一致しない音声（テレビ・他者等）を除外しました"
+                    } else {
+                        "音声が認識されませんでした"
+                    }
+                    updateState(State.IDLE, customMessage = emptyMsg)
                 }
             }
             return
@@ -1257,6 +1377,7 @@ class VoiceFloatImeService : InputMethodService() {
         val aiEligible = GeminiPostFormatter.shouldRunAiFormatting(prefs, sessionEngineId, collectedContext)
         val shouldFormat = aiEligible && (
             isEditMode ||
+                !prefs.enableSmartShortBypass ||
                 if (isSearchBar) {
                     VOICE_COMMAND_HINT_REGEX.containsMatchIn(localPreprocessed)
                 } else {
@@ -1321,9 +1442,10 @@ class VoiceFloatImeService : InputMethodService() {
         }
 
         // Requirement 2: If sentences were prefetched (and/or live-committed) mid-speech,
-        // flush only any un-emitted prefetched chunks in order and SSE-stream ONLY the final sentence!
+        // flush only any un-emitted prefetched chunks in order and SSE-stream ONLY the final sentence
+        // (or dispatch the tail immediately in parallel if a prefix chunk is still in-flight!).
         if (useFastStreaming && pipeline != null && pipeline.dispatchedChunkCount() > 0 && !isEditMode && !isSearchBar) {
-            pipeline.finalizeWithFinalTranscript(cleaned) { plan ->
+            pipeline.finalizeWithFinalTranscript(cleaned, prefetchTailInParallel = true) { plan ->
                 mainHandler.post {
                     if (sessionCounter.get() != sessionId) return@post
                     if (plan.prefetchedFormattedChunks.isNotEmpty()) {
@@ -1347,6 +1469,7 @@ class VoiceFloatImeService : InputMethodService() {
                     if (tailRaw.isEmpty()) {
                         val doneAll = liveCommittedText.toString().trimEnd('\n', '\r')
                         if (doneAll.isNotEmpty()) {
+                            vibrateShort()
                             prefs.lastTranscript = doneAll
                             finishInsertionFeedback(doneAll)
                         } else {
@@ -1518,7 +1641,10 @@ class VoiceFloatImeService : InputMethodService() {
                 mainHandler.post {
                     if (sessionCounter.get() != sessionId) return@post
                     activeFormatStreamHandle = null
-                    val finalClean = VoiceTextFormatter.applyBasicCommands(fullFormatted)
+                    val finalClean = LocalTextPreprocessor.restoreIntentionalFullWidthSpaces(
+                        preprocessedInput = preprocessedForLlm,
+                        formattedOutput = VoiceTextFormatter.applyBasicCommands(fullFormatted)
+                    )
                     val finalDisplay = renderForField(finalClean)
                     val totalMs = if (stopTriggeredAtMs > 0L) SystemClock.uptimeMillis() - stopTriggeredAtMs else -1L
                     Log.i(
@@ -1572,7 +1698,11 @@ class VoiceFloatImeService : InputMethodService() {
                         isComposingStreamActive = false
                         val combinedAll = alreadyCommittedPrefix + lastDisplayText
                         prefs.lastTranscript = combinedAll
-                        val note = if (showedInstantSpeculative) null else "$errMsg（途中まで確定）"
+                        val note = if (showedInstantSpeculative) {
+                            "⚠ AI整文失敗・原文で確定（$errMsg）"
+                        } else {
+                            "$errMsg（途中まで確定）"
+                        }
                         finishInsertionFeedback(combinedAll, warningNote = note)
                     } else {
                         isComposingStreamActive = false
@@ -1611,7 +1741,7 @@ class VoiceFloatImeService : InputMethodService() {
         fixedRules: String,
         lineBreakMode: LineBreakMode
     ) {
-        val cleaned = VoiceTextFormatter.normalizeWhitespace(rawFormattedChunk)
+        val cleaned = VoiceTextFormatter.applyBasicCommands(rawFormattedChunk)
         if (cleaned.isEmpty()) return
         val chunkLayer3 = LocalTextFormatter.processLayer3(
             rawText = cleaned,

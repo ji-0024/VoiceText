@@ -465,10 +465,11 @@ object KanjiReadingMatcher {
             return SpanMatch(looseState.bestEnd, looseRule)
         }
 
-        // Pass 4: Unambiguous 1-mora fuzzy match (voicing confusion / 1-kana substitution)
-        // for 5+ mora proper nouns starting with Kanji or Katakana.
-        val firstCh = text[start]
-        if (isKanji(firstCh) || isKatakanaChar(firstCh)) {
+        // Pass 4: Unambiguous voicing-only tolerance (濁音/清音 e.g. 情報館/消防館 -> 松保館)
+        // strictly for 3+ Kanji proper nouns sharing >= 1 Kanji with the target.
+        // Never fuzzy-mutates Katakana words (so `ケアプラス` is never overwritten by `けあぷらん=>ケアプラン`)
+        // and never performs arbitrary wildcard character substitution.
+        if (isKanji(text[start])) {
             val fuzzyState = FuzzySearchState()
             dfsFuzzy(
                 text = text,
@@ -798,17 +799,6 @@ object KanjiReadingMatcher {
                 advanceReadingFuzzy(sizeChild, reading, rIdx + 1, depth + 1, 1, state, onReached)
             }
         }
-
-        // 4. Single-mora substitution at depth >= 1 (e.g. 商工会 `こ` <-> `ほ`, 高彦 `こ` <-> `ろ`)
-        if (depth >= 1) {
-            for ((childCh, childNode) in children) {
-                if (state.statesVisited >= MAX_FUZZY_DFS_STATES_PER_POS) return
-                if (childCh == c) continue
-                if (voicingAlts != null && childCh in voicingAlts) continue
-                if (childCh == sizeAlt) continue
-                advanceReadingFuzzy(childNode, reading, rIdx + 1, depth + 1, 1, state, onReached)
-            }
-        }
     }
 
     private fun isFuzzyMatchAllowed(
@@ -821,7 +811,7 @@ object KanjiReadingMatcher {
         val spanLen = end - start
         if (spanLen < 3) return false
         if (rule.reading.length < LONG_READING_FREE_MATCH_LEN) return false
-        // Require collapsed reading >= 5 morae so 4-mora words like `よかいご` never fuzzy-mutate everyday text
+        // Require collapsed reading >= 5 morae so short words never fuzzy-mutate everyday text
         if (collapseLongVowels(expandProlongedSoundMarks(rule.reading)).length < LONG_READING_FREE_MATCH_LEN) {
             return false
         }
@@ -836,7 +826,6 @@ object KanjiReadingMatcher {
 
         var kanjiCount = 0
         var sharedKanjiCount = 0
-        var katakanaCount = 0
         for (idx in start until end) {
             val c = text[idx]
             when {
@@ -844,25 +833,14 @@ object KanjiReadingMatcher {
                     kanjiCount++
                     if (c in rule.targetKanji) sharedKanjiCount++
                 }
-                isKatakanaChar(c) -> katakanaCount++
                 c == ' ' || c == '　' -> Unit
-                // ZERO Hiragana/particles allowed in fuzzy spans (prevents `世話に` -> `要介護`)
+                // Pure Kanji (+ optional space) ONLY — never mutate Katakana (`ケアプラス` vs `ケアプラン`) or Hiragana!
                 else -> return false
             }
         }
 
-        if (kanjiCount > 0) {
-            // Kanji fuzzy spans MUST have >= 3 Kanji and share at least 1 Kanji with the target
-            // (e.g. 商工館/情報館/消防館 -> 松保館 shares 館; 山田高彦 -> 山田貴裕 shares 山,田)
-            if (kanjiCount < 3 || sharedKanjiCount < 1) return false
-            return true
-        }
-
-        // Pure Katakana fuzzy spans require >= 5 Katakana chars and word boundaries
-        if (katakanaCount < 5) return false
-        val prevIsKata = start > 0 && isKatakanaChar(text[start - 1])
-        val nextIsKata = end < text.length && isKatakanaChar(text[end])
-        return !prevIsKata && !nextIsKata
+        // Kanji voicing-fuzzy spans MUST have >= 3 Kanji and share at least 1 Kanji with the target
+        return kanjiCount >= 3 && sharedKanjiCount >= 1
     }
 
     private fun scoreMatch(text: String, start: Int, end: Int, rule: PhoneticRule): Int {
@@ -958,9 +936,17 @@ object KanjiReadingMatcher {
             }
         }
 
+        // 3-mora readings on Kanji spans are mathematically too short once kun'yomi/nanori
+        // readings are included (e.g. `活動`/`行動` reading `い+どう` and colliding with `いどう=>移動`,
+        // or `日差し` colliding with 3-mora rules). Keep 3-mora rules for all-Kana spans only;
+        // require >= 4 morae for Kanji-to-Kanji phonetic matching.
+        if (rule.reading.length < 4) {
+            return false
+        }
+
         // 2-Kanji (or 1-Kanji) spans targeting Kanji are the highest false-positive zone because
         // everyday Japanese 2-Kanji jukugo have dozens of Mozc nanori reading combinations.
-        // Require at least 1 shared Kanji (e.g. `巨宅`->`居宅`, `大田`->`太田`, `誤塩`->`誤嚥`),
+        // Require at least 1 shared Kanji (e.g. `巨宅`->`居宅`),
         // while still allowing non-Kanji targets (`東海`->`トーカイ`, `公開`->`コーカイ`) and
         // 4+ char mixed proper nouns with 2+ trailing kana (`勝歩かん`->`松保館`).
         if (kanjiCount <= 2 && hiraganaCount < 2 && rule.targetKanji.isNotEmpty()) {

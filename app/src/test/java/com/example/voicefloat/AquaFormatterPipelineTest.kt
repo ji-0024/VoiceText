@@ -137,6 +137,8 @@ class AquaFormatterPipelineTest {
         assertTrue(standard.contains("山田, 田中"))
         assertTrue(standard.contains("お世話になっております。"))
         assertTrue(standard.contains("「しかし」「でも」「ただ」などの逆接は言い直しではないため削除しない。"))
+        assertTrue(standard.contains("文脈による同音・類音誤変換の補正"))
+        assertFalse(Prefs.DEFAULT_ENABLE_SMART_SHORT_BYPASS)
 
         val light = PromptTemplates.buildSystemInstruction(PromptMode.LIGHT, ctx)
         assertTrue(light.contains("トーン=BUSINESS"))
@@ -405,11 +407,11 @@ class AquaFormatterPipelineTest {
         // Already-correct canonical text stays untouched
         assertEquals("松保館と山川商事", LocalTextFormatter.applyFixedReplacements("松保館と山川商事", rules))
 
-        // 3..4 mora readings replace ONLY when sharing at least one kanji (or all-kana),
-        // protecting unrelated common homophones like 以上 / 正式 / 解除!
+        // 4-mora kanji readings with shared kanji match (`義事録`->`議事録`), while 3-mora rules
+        // normalize all-kana (`ゴエン`->`誤嚥`) without risking `活動`/`行動`->`移動` collisions.
         assertEquals("議事録を確認", LocalTextFormatter.applyFixedReplacements("義事録を確認", rules))
         assertEquals("議事録を確認", LocalTextFormatter.applyFixedReplacements("ギジロクを確認", rules))
-        assertEquals("誤嚥に注意", LocalTextFormatter.applyFixedReplacements("誤塩に注意", rules))
+        assertEquals("誤嚥に注意", LocalTextFormatter.applyFixedReplacements("ゴエンに注意", rules))
         assertEquals("以上です。", LocalTextFormatter.applyFixedReplacements("以上です。", rules))
         assertEquals("正式にお願いします。", LocalTextFormatter.applyFixedReplacements("正式にお願いします。", rules))
         assertEquals("ロック解除しました。", LocalTextFormatter.applyFixedReplacements("ロック解除しました。", rules))
@@ -525,7 +527,7 @@ class AquaFormatterPipelineTest {
         assertEquals("以上です。", LocalTextFormatter.applyFixedReplacements("以上です。", rules))
         assertEquals("正式にお願いします。", LocalTextFormatter.applyFixedReplacements("正式にお願いします。", rules))
         assertEquals("ロック解除しました。", LocalTextFormatter.applyFixedReplacements("ロック解除しました。", rules))
-        val everydayRules = rules + "\nようかいご=>要介護\nひのは=>日野葉\nあきの=>秋野\nまさよしき=>正良木\nぜんちゅう=>全中\nにちじ=>日次"
+        val everydayRules = rules + "\nようかいご=>要介護\nひのは=>日野葉\nあきの=>秋野\nまさよしき=>正良木\nぜんちゅう=>全中\nにちじ=>日次\nいどう=>移動\nひさし=>日向"
         assertEquals("今年は大変お世話になりました。", LocalTextFormatter.applyFixedReplacements("今年は大変お世話になりました。", everydayRules))
         assertEquals("本日はよろしくお願いいたします。", LocalTextFormatter.applyFixedReplacements("本日はよろしくお願いいたします。", everydayRules))
         assertEquals("明日の10時に伺います。", LocalTextFormatter.applyFixedReplacements("明日の10時に伺います。", everydayRules))
@@ -534,19 +536,24 @@ class AquaFormatterPipelineTest {
         assertEquals("正式な書類を提出しました。", LocalTextFormatter.applyFixedReplacements("正式な書類を提出しました。", everydayRules))
         assertEquals("午前中は事務所にいます。", LocalTextFormatter.applyFixedReplacements("午前中は事務所にいます。", everydayRules))
         assertEquals("薬を飲んで少し休んでいます。", LocalTextFormatter.applyFixedReplacements("薬を飲んで少し休んでいます。", everydayRules))
+        assertEquals("活動を続けています。", LocalTextFormatter.applyFixedReplacements("活動を続けています。", everydayRules))
+        assertEquals("五分前行動を心がけます。", LocalTextFormatter.applyFixedReplacements("五分前行動を心がけます。", everydayRules))
+        assertEquals("暖かい日差しが気持ちいいです。", LocalTextFormatter.applyFixedReplacements("暖かい日差しが気持ちいいです。", everydayRules))
 
         // 2. Canonical long-vowel normalization across all lengths >= 3 (without false short-vowel collision)
-        assertEquals("太田様", LocalTextFormatter.applyFixedReplacements("大田様", rules))
         assertEquals("太田様", LocalTextFormatter.applyFixedReplacements("おーた様", rules))
+        assertEquals("太田様", LocalTextFormatter.applyFixedReplacements("オオタ様", rules))
         assertEquals("トーカイ", LocalTextFormatter.applyFixedReplacements("東海", rules))
         assertEquals("都会です。", LocalTextFormatter.applyFixedReplacements("都会です。", rules))
         assertEquals("請求書を送ります。", LocalTextFormatter.applyFixedReplacements("セーキューショを送ります。", rules))
 
-        // 3. 1-mora fuzzy matching for 5+ mora proper nouns (voicing confusion & 1-kana substitution)
-        assertEquals("松保館に連絡します。", LocalTextFormatter.applyFixedReplacements("商工館に連絡します。", rules))
+        // 3. Voicing-only tolerance for 3+ Kanji proper nouns sharing >= 1 Kanji (NO wildcard substitution, NO Katakana mutation!)
         assertEquals("松保館に連絡します。", LocalTextFormatter.applyFixedReplacements("情報館に連絡します。", rules))
         assertEquals("松保館に連絡します。", LocalTextFormatter.applyFixedReplacements("消防館に連絡します。", rules))
-        assertEquals("山田貴裕様", LocalTextFormatter.applyFixedReplacements("山田高彦様", rules))
+        // Distinct 1-char-different names and Katakana words MUST NOT be mutated!
+        assertEquals("山田高一様", LocalTextFormatter.applyFixedReplacements("山田高一様", rules))
+        assertEquals("ケアプラス", LocalTextFormatter.applyFixedReplacements("ケアプラス", "けあぷらん=>ケアプラン"))
+        assertEquals("ケアプラン", LocalTextFormatter.applyFixedReplacements("けあぷらん", "けあぷらん=>ケアプラン"))
         // Common everyday compound must not be mutated
         assertEquals("情報交換します。", LocalTextFormatter.applyFixedReplacements("情報交換します。", rules))
 

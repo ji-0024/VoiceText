@@ -177,6 +177,7 @@ class SentencePrefetchPipeline(
      */
     fun finalizeWithFinalTranscript(
         finalRawText: String,
+        prefetchTailInParallel: Boolean = false,
         onReady: (FinalizePlan) -> Unit
     ) {
         if (canceled.get()) return
@@ -210,6 +211,14 @@ class SentencePrefetchPipeline(
                 waitingCallback = null
                 toDispatch = emptyList()
             } else {
+                // Prefix chunk(s) are still in-flight on the network: dispatch the final tail
+                // immediately in parallel (strictly preserving output order in buildPlanLocked)
+                // to eliminate serial prefix + tail double-waiting.
+                if (prefetchTailInParallel && alignment.remainingTail.trim().isNotEmpty()) {
+                    enqueueSegmentLocked(alignment.remainingTail)
+                    waitingMatchedCount = chunks.size
+                    waitingRemainingTail = ""
+                }
                 immediatePlan = null
                 toDispatch = collectDispatchableLocked()
             }
@@ -238,6 +247,8 @@ class SentencePrefetchPipeline(
             h.cancel()
         }
     }
+
+    internal fun isCanceled(): Boolean = canceled.get()
 
     internal fun dispatchedChunkCount(): Int = synchronized(lock) { chunks.size }
 

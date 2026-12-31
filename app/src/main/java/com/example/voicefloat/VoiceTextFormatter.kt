@@ -112,6 +112,12 @@ object VoiceTextFormatter {
     private val TRAILING_LINE_SPACES_REGEX = Regex("[ \\t]+\\n")
     private val EXCESS_NEWLINES_REGEX = Regex("\\n{3,}")
 
+    // Convert half-width ? / ! produced by ASR intonation (e.g. Haas「大丈夫ですか?」) into
+    // full-width ？ / ！ after Japanese characters while strictly protecting URLs and English text.
+    private val JAPANESE_HALFWIDTH_Q_EX_REGEX = Regex(
+        "(?<=[ぁ-んァ-ヶー一-龥々〆ヵヶ」』）)》】〜～…？！])([?!]+)(?![A-Za-z0-9_=&/%])"
+    )
+
     private val SHORTHAND_WORD_CANONICAL = mapOf(
         "笑い" to "笑",
         "わらい" to "笑",
@@ -176,8 +182,22 @@ object VoiceTextFormatter {
         result = HALF_SPACE_CMD_REGEX.replace(result, " ")
         result = FULL_SPACE_CMD_REGEX.replace(result, "　")
         result = BARE_SPACE_CMD_REGEX.replace(result, "　")
+        result = normalizeJapaneseQuestionAndExclamationMarks(result)
         result = inferQuestionMarks(result)
         return normalizeWhitespace(result)
+    }
+
+    /**
+     * Converts half-width `?` / `!` following Japanese text into full-width `？` / `！`
+     * without touching URLs or English sentences.
+     */
+    fun normalizeJapaneseQuestionAndExclamationMarks(text: String): String {
+        if (text.isEmpty() || (!text.contains('?') && !text.contains('!'))) return text
+        return JAPANESE_HALFWIDTH_Q_EX_REGEX.replace(text) { match ->
+            match.groupValues[1]
+                .replace('?', '？')
+                .replace('!', '！')
+        }
     }
 
     /**

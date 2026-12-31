@@ -17,9 +17,10 @@ object LocalTextPreprocessor {
         "(?:^|(?<=[、。？！!?\\s]))(?:えーっと|えーと|えっと|あのー|あのう|そのー|うーんと|うーん|んーと)(?:[、,\\s　]*)"
     )
 
-    // Short / context-sensitive fillers removed ONLY when explicitly separated by pause punctuation or space
+    // Short / context-sensitive hesitation fillers removed ONLY when explicitly separated by comma;
+    // preserve emotional/conversational interjections like 「ああ、」「あー、」「えっ、」「うん、」!
     private val PUNCTUATED_FILLER_REGEX = Regex(
-        "(?:^|(?<=[、。？！!?\\s]))(?:えー+|あー+|まあ|えっ|んー+|あの|その)[、,]+[ \\t　]*"
+        "(?:^|(?<=[、。？！!?\\s]))(?:えー+|んー+|あの|その)[、,]+[ \\t　]*"
     )
 
     private val DUPLICATE_COMMA_REGEX = Regex("、{2,}")
@@ -132,5 +133,46 @@ object LocalTextPreprocessor {
         } else {
             commandsApplied
         }
+    }
+
+    /**
+     * Preserves intentional full-width spaces (`　`) spoken via 「スペース」 if an LLM
+     * post-formatter normalized them into a Japanese comma (`、`), ASCII comma/space, or deleted them.
+     * Only activates when `preprocessedInput` contains `　` and `formattedOutput` has fewer `　`.
+     */
+    fun restoreIntentionalFullWidthSpaces(
+        preprocessedInput: String,
+        formattedOutput: String
+    ): String {
+        if (preprocessedInput.isEmpty() || formattedOutput.isEmpty()) return formattedOutput
+        val inputSpaceCount = preprocessedInput.count { it == '　' }
+        if (inputSpaceCount == 0) return formattedOutput
+        if (formattedOutput.count { it == '　' } >= inputSpaceCount) return formattedOutput
+
+        var result = formattedOutput
+        var searchFrom = 0
+        var spaceIdx = preprocessedInput.indexOf('　')
+        while (spaceIdx > 0 && spaceIdx < preprocessedInput.lastIndex) {
+            val leftChunk = preprocessedInput.substring(0, spaceIdx)
+                .takeLastWhile { it != '　' && !it.isWhitespace() && it != '、' && it != '。' }
+            val rightChunk = preprocessedInput.substring(spaceIdx + 1)
+                .takeWhile { it != '　' && !it.isWhitespace() && it != '、' && it != '。' }
+            if (leftChunk.isNotEmpty() && rightChunk.isNotEmpty()) {
+                val leftAnchor = leftChunk.takeLast(minOf(2, leftChunk.length))
+                val rightAnchor = rightChunk.take(minOf(2, rightChunk.length))
+                val pattern = Regex(
+                    Regex.escape(leftAnchor) + "[、,， \\t]*" + Regex.escape(rightAnchor)
+                )
+                val match = pattern.find(result, startIndex = searchFrom.coerceAtMost(result.length))
+                if (match != null) {
+                    val replacement = "$leftAnchor　$rightAnchor"
+                    result = result.replaceRange(match.range, replacement)
+                    // Advance right past the inserted `　` so chained `A　B　C` keeps matching `B　C`
+                    searchFrom = match.range.first + leftAnchor.length + 1
+                }
+            }
+            spaceIdx = preprocessedInput.indexOf('　', startIndex = spaceIdx + 1)
+        }
+        return result
     }
 }

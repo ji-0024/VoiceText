@@ -144,8 +144,28 @@ class HaasComponentsTest {
             noisy[i] = (0.20 * sin(2.0 * PI * 440.0 * i / sr)).toFloat()
         }
         val trimmedNoisy = HaasOnnxEngine.trimOuterSilence(noisy, sr, whisperMode = false)
-        assertTrue("Expected noisy 4s clip trimmed below 2.0s, got ${trimmedNoisy.size}", trimmedNoisy.size < sr * 2)
+        assertTrue("Expected noisy 4s clip trimmed below 2.2s, got ${trimmedNoisy.size}", trimmedNoisy.size < sr * 22 / 10)
         assertTrue("Expected speech preserved (>= 0.6s), got ${trimmedNoisy.size}", trimmedNoisy.size >= sr * 6 / 10)
+
+        // Regression: loud first half (0.55 amplitude) + quieter second half (0.04 amplitude = ~0.028 RMS)
+        // must NEVER clip the quieter second half!
+        val loudThenQuiet = FloatArray(sr * 6) { i ->
+            (0.005 * sin(2.0 * PI * 120.0 * i / sr)).toFloat()
+        }
+        // Loud speech 0.5s..1.5s
+        for (i in (sr * 5 / 10) until (sr * 15 / 10)) {
+            loudThenQuiet[i] = (0.55 * sin(2.0 * PI * 440.0 * i / sr)).toFloat()
+        }
+        // Quieter conversational speech 3.5s..5.5s (amplitude 0.04 -> RMS 0.028)
+        for (i in (sr * 35 / 10) until (sr * 55 / 10)) {
+            loudThenQuiet[i] = (0.04 * sin(2.0 * PI * 440.0 * i / sr)).toFloat()
+        }
+        val preserved = HaasOnnxEngine.trimOuterSilence(loudThenQuiet, sr, whisperMode = false)
+        // Must keep from ~0.3s through ~5.85s (>= 5.0s = 80000 samples)!
+        assertTrue(
+            "Quieter second half was clipped! Expected >= 80000 samples, got ${preserved.size}",
+            preserved.size >= sr * 5
+        )
     }
 
     @Test
@@ -227,5 +247,35 @@ class HaasComponentsTest {
             }
         }
         assertTrue("Expected adaptive breath-pause VAD to flush during 0.6s noisy pause", triggered)
+    }
+
+    @Test
+    fun voiceprintCosineSimilarityAndSpeakerGateWindowSelectionWorkAccurately() {
+        val v1 = HaasVoiceprintManager.normalizeUnitVector(
+            FloatArray(HaasVoiceprintManager.EMBEDDING_DIM) { i -> if (i % 2 == 0) 1f else 0f }
+        )!!
+        val vOrth = HaasVoiceprintManager.normalizeUnitVector(
+            FloatArray(HaasVoiceprintManager.EMBEDDING_DIM) { i -> if (i % 2 == 1) 1f else 0f }
+        )!!
+        val vOpp = FloatArray(v1.size) { i -> -v1[i] }
+
+        assertTrue(abs(HaasVoiceprintManager.cosineSimilarity(v1, v1) - 1.0f) < 1e-4f)
+        assertTrue(abs(HaasVoiceprintManager.cosineSimilarity(v1, vOrth)) < 1e-4f)
+        assertTrue(abs(HaasVoiceprintManager.cosineSimilarity(v1, vOpp) + 1.0f) < 1e-4f)
+
+        // Short audio (<= 2.4s) -> single window covering entire clip
+        val shortClip = FloatArray(16_000 * 2) { 0.1f }
+        val shortWins = HaasOnnxEngine.selectSpeakerGateWindows(shortClip, 16_000)
+        assertEquals(1, shortWins.size)
+        assertEquals(shortClip.size, shortWins[0].size)
+
+        // Longer audio (8s) -> two non-overlapping 1.6s windows (start & end)
+        val longClip = FloatArray(16_000 * 8) { i -> if (i < 16_000 * 4) 0.1f else 0.2f }
+        val longWins = HaasOnnxEngine.selectSpeakerGateWindows(longClip, 16_000)
+        assertEquals(2, longWins.size)
+        assertEquals(16_000 * 16 / 10, longWins[0].size)
+        assertEquals(16_000 * 16 / 10, longWins[1].size)
+        assertEquals(0.1f, longWins[0][0], 1e-5f)
+        assertEquals(0.2f, longWins[1][0], 1e-5f)
     }
 }

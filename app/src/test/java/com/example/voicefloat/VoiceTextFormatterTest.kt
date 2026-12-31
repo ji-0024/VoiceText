@@ -220,5 +220,20 @@ class VoiceTextFormatterTest {
             "お疲れ様です。明日行こうかと思います。なかなか難しいですね。",
             VoiceTextFormatter.applyBasicCommands("お疲れ様です。明日行こうかと思います。なかなか難しいですね。")
         )
+
+        // Half-width ? / ! from ASR intonation after Japanese become full-width ？ / ！,
+        // while English sentences and URLs stay untouched.
+        assertEquals(
+            "明日行きますか？",
+            VoiceTextFormatter.applyBasicCommands("明日行きますか?")
+        )
+        assertEquals(
+            "本当？！すごい！",
+            VoiceTextFormatter.applyBasicCommands("本当?!すごい!")
+        )
+        assertEquals(
+            "What is this? https://example.com/search?q=1",
+            VoiceTextFormatter.applyBasicCommands("What is this? https://example.com/search?q=1")
+        )
     }
 }

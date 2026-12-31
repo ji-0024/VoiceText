@@ -116,6 +116,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var myVoiceStrengthLightRadio: RadioButton
     private lateinit var myVoiceStrengthMediumRadio: RadioButton
     private lateinit var myVoiceStrengthMaxRadio: RadioButton
+    private lateinit var myVoiceGateSwitch: SwitchCompat
+    private lateinit var myVoiceGateThresholdRadioGroup: RadioGroup
+    private lateinit var myVoiceGateLooseRadio: RadioButton
+    private lateinit var myVoiceGateStandardRadio: RadioButton
+    private lateinit var myVoiceGateStrictRadio: RadioButton
     private lateinit var myVoiceDeleteButton: Button
     private lateinit var lineBreakRadioGroup: RadioGroup
     private lateinit var lineBreakNoneRadio: RadioButton
@@ -132,6 +137,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var smartModeSwitch: SwitchCompat
     private lateinit var postFormatSwitch: SwitchCompat
     private lateinit var fastStreamingFormatSwitch: SwitchCompat
+    private lateinit var smartShortBypassSwitch: SwitchCompat
     private lateinit var formatModelSpinner: Spinner
     private var isUpdatingFormatModelSpinner: Boolean = false
     private lateinit var systemPromptSummaryText: TextView
@@ -456,7 +462,7 @@ class MainActivity : AppCompatActivity() {
         }
         enrollGuideBox.addView(
             TextView(this).apply {
-                text = "📖 登録用おすすめセリフ（合計 約10〜12秒・静かな場所で続けて読む）"
+                text = "📖 登録用おすすめセリフ（約8〜10秒・静かな場所で普段のはっきりした声で読む）"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setTypeface(null, Typeface.BOLD)
                 setPadding(0, 0, 0, dpToPx(4))
@@ -464,16 +470,7 @@ class MainActivity : AppCompatActivity() {
         )
         enrollGuideBox.addView(
             TextView(this).apply {
-                text = "【① 普段の自然な声で（約7秒）】\n" +
-                    "「じゃあ、来週の水曜日に事務所へ行って、社長と利用者さんの資料をちゃんと調整しときますね。場所は大丈夫かな？」"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setPadding(0, 0, 0, dpToPx(6))
-            }
-        )
-        enrollGuideBox.addView(
-            TextView(this).apply {
-                text = "【② そのまま少し抑えた小声で（約4秒）】\n" +
-                    "「ちょっと急ぎの連絡だけど、準備でき次第すぐ写真も送っちゃうね。」"
+                text = "「じゃあ、来週の水曜日に事務所へ行って、社長と利用者さんの資料をちゃんと調整しときますね。場所は大丈夫かな？ちょっと急ぎの連絡だけど、準備でき次第すぐ写真も送っちゃうね。」"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             }
         )
@@ -498,10 +495,10 @@ class MainActivity : AppCompatActivity() {
         }
         myVoiceCard.addView(myVoiceFocusSwitch, matchWrapParams(bottomMarginDp = 6))
 
-        myVoiceCard.addView(makeLabel("声紋フォーカスの強さ（キーボード上部の 👤 でも切替可）"))
         myVoiceStrengthRadioGroup = RadioGroup(this).apply {
             orientation = RadioGroup.VERTICAL
         }
+        myVoiceCard.addView(makeLabel("声紋フォーカスの強さ（キーボード上部の 👤 でも切替可）"))
         myVoiceStrengthLightRadio = RadioButton(this).apply {
             id = View.generateViewId()
             text = "弱（0.55・ささやきモード併用向け）"
@@ -525,13 +522,53 @@ class MainActivity : AppCompatActivity() {
                 else -> Prefs.MY_VOICE_STRENGTH_MAX
             }
         }
-        myVoiceCard.addView(myVoiceStrengthRadioGroup, matchWrapParams(bottomMarginDp = 6))
+        myVoiceCard.addView(myVoiceStrengthRadioGroup, matchWrapParams(bottomMarginDp = 8))
+
+        myVoiceGateSwitch = SwitchCompat(this).apply {
+            text = "他人・テレビ音声ブロック（声紋一致度で除外・推奨）"
+            isChecked = prefs.enableMyVoiceGate
+            setPadding(0, dpToPx(2), 0, dpToPx(4))
+            setOnCheckedChangeListener { _, isChecked ->
+                prefs.enableMyVoiceGate = isChecked
+            }
+        }
+        myVoiceCard.addView(myVoiceGateSwitch, matchWrapParams(bottomMarginDp = 4))
+
+        myVoiceCard.addView(makeLabel("他人音声ブロックの厳しさ"))
+        myVoiceGateThresholdRadioGroup = RadioGroup(this).apply {
+            orientation = RadioGroup.VERTICAL
+        }
+        myVoiceGateLooseRadio = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "ゆるめ（0.45・小声/早口を弾きにくい）"
+        }
+        myVoiceGateStandardRadio = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "標準（0.55・テレビや別人の声を除外・推奨）"
+        }
+        myVoiceGateStrictRadio = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "厳しめ（0.65・騒がしい環境で強く除外）"
+        }
+        myVoiceGateThresholdRadioGroup.addView(myVoiceGateLooseRadio)
+        myVoiceGateThresholdRadioGroup.addView(myVoiceGateStandardRadio)
+        myVoiceGateThresholdRadioGroup.addView(myVoiceGateStrictRadio)
+        applyMyVoiceGateThresholdSelectionToUi(prefs.myVoiceGateThreshold)
+        myVoiceGateThresholdRadioGroup.setOnCheckedChangeListener { _, checkedId ->
+            prefs.myVoiceGateThreshold = when (checkedId) {
+                myVoiceGateLooseRadio.id -> Prefs.MY_VOICE_GATE_LOOSE
+                myVoiceGateStrictRadio.id -> Prefs.MY_VOICE_GATE_STRICT
+                else -> Prefs.MY_VOICE_GATE_STANDARD
+            }
+        }
+        myVoiceCard.addView(myVoiceGateThresholdRadioGroup, matchWrapParams(bottomMarginDp = 6))
 
         myVoiceDeleteButton = Button(this).apply {
             text = "登録済みのマイボイス声紋を削除"
             visibility = View.GONE
             setOnClickListener {
                 HaasVoiceprintManager.deleteVoiceprint(this@MainActivity)
+                HaasOnnxEngine.releaseSpeakerSessionAsync()
                 prefs.enableMyVoiceFocus = false
                 myVoiceFocusSwitch.isChecked = false
                 Toast.makeText(this@MainActivity, "マイボイス声紋を削除しました", Toast.LENGTH_SHORT).show()
@@ -542,7 +579,7 @@ class MainActivity : AppCompatActivity() {
 
         myVoiceCard.addView(
             TextView(this).apply {
-                text = "※ 声紋データは端末内のみに保存され外部送信されません。登録時は「普段の声＋少し小声」を混ぜて5〜10秒話すと、ささやき併用時も認識しやすくなります。"
+                text = "※ 声紋データは端末内のみに保存され外部送信されません。普段のはっきりした声だけで8〜10秒登録すると、テレビや他人の声との識別精度が最も高くなります。"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             }
         )
@@ -1064,8 +1101,9 @@ class MainActivity : AppCompatActivity() {
         container.addView(makeSectionHeader("第2層 AI整文（Gemini・共通設定）"))
 
         postFormatSwitch = SwitchCompat(this).apply {
-            text = "Gemini 高精度整文（デフォルトOFF・速度重視／要Geminiキー）"
+            text = "オンライン認識のGemini高精度整文（デフォルトOFF・速度重視／要Geminiキー）"
             isChecked = prefs.enablePostFormat
+            visibility = if (prefs.asrProvider == AsrProvider.HAAS_OFFLINE) View.GONE else View.VISIBLE
             setPadding(0, dpToPx(4), 0, dpToPx(4))
             setOnCheckedChangeListener { _, isChecked ->
                 prefs.enablePostFormat = isChecked
@@ -1082,6 +1120,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
         container.addView(fastStreamingFormatSwitch, matchWrapParams(bottomMarginDp = 4))
+
+        smartShortBypassSwitch = SwitchCompat(this).apply {
+            text = "短文はAI整文をスキップ（オフライン最速確定・文脈誤変換補正なし）"
+            isChecked = prefs.enableSmartShortBypass
+            setPadding(0, dpToPx(4), 0, dpToPx(4))
+            setOnCheckedChangeListener { _, isChecked ->
+                prefs.enableSmartShortBypass = isChecked
+            }
+        }
+        container.addView(smartShortBypassSwitch, matchWrapParams(bottomMarginDp = 4))
 
         container.addView(
             TextView(this).apply {
@@ -1141,7 +1189,41 @@ class MainActivity : AppCompatActivity() {
                     showSystemPromptEditorDialog()
                 }
             },
-            matchWrapParams(bottomMarginDp = 16)
+            matchWrapParams(bottomMarginDp = 12)
+        )
+
+        container.addView(makeLabel("Gemini API 料金・利用状況の確認"))
+        val billingRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        billingRow.addView(
+            Button(this).apply {
+                text = "💳 利用量・月額上限"
+                setOnClickListener {
+                    openExternalUrl(GEMINI_AI_STUDIO_SPEND_URL)
+                }
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dpToPx(6)
+            }
+        )
+        billingRow.addView(
+            Button(this).apply {
+                text = "📊 Cloud請求レポート"
+                setOnClickListener {
+                    openExternalUrl(GOOGLE_CLOUD_BILLING_REPORTS_URL)
+                }
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        container.addView(billingRow, matchWrapParams(bottomMarginDp = 4))
+        container.addView(
+            TextView(this).apply {
+                text = "※ ブラウザで Google AI Studio（利用量・月額上限設定）または Google Cloud 請求レポートを開きます。"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(Color.parseColor("#546E7A"))
+                setPadding(0, 0, 0, dpToPx(12))
+            }
         )
 
         // Save button
@@ -1192,6 +1274,8 @@ class MainActivity : AppCompatActivity() {
         applyWhisperBoostSelectionToUi(prefs.whisperBoostLevel)
         myVoiceFocusSwitch.isChecked = prefs.enableMyVoiceFocus && HaasVoiceprintManager.hasVoiceprint(this)
         applyMyVoiceStrengthSelectionToUi(prefs.myVoiceFocusStrength)
+        myVoiceGateSwitch.isChecked = prefs.enableMyVoiceGate
+        applyMyVoiceGateThresholdSelectionToUi(prefs.myVoiceGateThreshold)
         applyLineBreakSelectionToUi(prefs.lineBreakMode)
         applyPromptModeSelectionToUi(prefs.promptMode)
         contextBeforeCursorSwitch.isChecked = prefs.enableContextBeforeCursor
@@ -1200,6 +1284,7 @@ class MainActivity : AppCompatActivity() {
         smartModeSwitch.isChecked = prefs.enableSmartMode
         postFormatSwitch.isChecked = prefs.enablePostFormat
         fastStreamingFormatSwitch.isChecked = prefs.enableFastStreamingFormat
+        smartShortBypassSwitch.isChecked = prefs.enableSmartShortBypass
         syncLiveModelUiFromPrefs()
         syncFormatModelUiFromPrefs()
         updateSystemPromptSummary()
@@ -1222,6 +1307,9 @@ class MainActivity : AppCompatActivity() {
         geminiConfigPanel.visibility = if (provider == AsrProvider.GEMINI_LIVE) View.VISIBLE else View.GONE
         amivoiceConfigPanel.visibility = if (provider == AsrProvider.AMIVOICE) View.VISIBLE else View.GONE
         deepgramConfigPanel.visibility = if (provider == AsrProvider.DEEPGRAM) View.VISIBLE else View.GONE
+        if (::postFormatSwitch.isInitialized) {
+            postFormatSwitch.visibility = if (provider == AsrProvider.HAAS_OFFLINE) View.GONE else View.VISIBLE
+        }
     }
 
     override fun onPause() {
@@ -1410,6 +1498,12 @@ class MainActivity : AppCompatActivity() {
             myVoiceStrengthMediumRadio.isChecked -> Prefs.MY_VOICE_STRENGTH_MEDIUM
             else -> Prefs.MY_VOICE_STRENGTH_MAX
         }
+        prefs.enableMyVoiceGate = myVoiceGateSwitch.isChecked
+        prefs.myVoiceGateThreshold = when {
+            myVoiceGateLooseRadio.isChecked -> Prefs.MY_VOICE_GATE_LOOSE
+            myVoiceGateStrictRadio.isChecked -> Prefs.MY_VOICE_GATE_STRICT
+            else -> Prefs.MY_VOICE_GATE_STANDARD
+        }
         prefs.lineBreakMode = when {
             lineBreakNoneRadio.isChecked -> LineBreakMode.NONE
             lineBreakSingleRadio.isChecked -> LineBreakMode.SINGLE
@@ -1426,6 +1520,7 @@ class MainActivity : AppCompatActivity() {
         prefs.enableSmartMode = smartModeSwitch.isChecked
         prefs.enablePostFormat = postFormatSwitch.isChecked
         prefs.enableFastStreamingFormat = fastStreamingFormatSwitch.isChecked
+        prefs.enableSmartShortBypass = smartShortBypassSwitch.isChecked
         FORMAT_MODEL_PRESETS.getOrNull(formatModelSpinner.selectedItemPosition)?.let {
             prefs.formatModelName = it.first
         }
@@ -1478,6 +1573,14 @@ class MainActivity : AppCompatActivity() {
             strength <= 0.65f -> myVoiceStrengthLightRadio.isChecked = true
             strength <= 0.90f -> myVoiceStrengthMediumRadio.isChecked = true
             else -> myVoiceStrengthMaxRadio.isChecked = true
+        }
+    }
+
+    private fun applyMyVoiceGateThresholdSelectionToUi(threshold: Float) {
+        when {
+            threshold <= 0.50f -> myVoiceGateLooseRadio.isChecked = true
+            threshold >= 0.60f -> myVoiceGateStrictRadio.isChecked = true
+            else -> myVoiceGateStandardRadio.isChecked = true
         }
     }
 
@@ -1552,7 +1655,7 @@ class MainActivity : AppCompatActivity() {
         }
         isEnrollingVoice = true
         enrollStartMs = SystemClock.uptimeMillis()
-        myVoiceStatusText.text = "🔴 録音中…下のガイド文（①普段の声 → ②小声）を読んで、終わったらもう一度タップ"
+        myVoiceStatusText.text = "🔴 録音中…下のガイド文を普段のはっきりした声で読んで、終わったらもう一度タップ"
         myVoiceStatusText.setTextColor(Color.parseColor("#D32F2F"))
         myVoiceDeleteButton.isEnabled = false
         myVoiceDownloadButton.isEnabled = false
@@ -2453,6 +2556,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun openExternalUrl(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: Throwable) {
+            Toast.makeText(this, "ブラウザを開けませんでした: $url", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun dpToPx(dp: Int): Int {
         return TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP,
@@ -2463,6 +2574,8 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val CLIP_LABEL = "VoiceText"
+        private const val GEMINI_AI_STUDIO_SPEND_URL = "https://aistudio.google.com/spend"
+        private const val GOOGLE_CLOUD_BILLING_REPORTS_URL = "https://console.cloud.google.com/billing/reports"
         private const val DEFAULT_RULES_EXPORT_FILENAME = "voicetext_rules.txt"
         private const val MAX_IMPORT_FILE_BYTES = 2 * 1024 * 1024
         private const val MAX_ENROLL_CAPTURE_SEC = 20.0

@@ -5,6 +5,7 @@ import com.example.voicefloat.format.CollectedTextContext
 import com.example.voicefloat.format.FormatStreamHandle
 import com.example.voicefloat.format.GeminiPostFormatter
 import com.example.voicefloat.format.LocalTextPreprocessor
+import com.example.voicefloat.format.PromptMode
 import com.example.voicefloat.format.PromptTemplates
 import com.example.voicefloat.format.ReplacementPreset
 import com.example.voicefloat.format.SentencePrefetchPipeline
@@ -366,5 +367,129 @@ class FastFormattingPipelineTest {
                 context = chatCtx
             )
         )
+    }
+
+    @Test
+    fun restoreIntentionalFullWidthSpacesPreventsLlmCommaReplacement() {
+        // LLM normalized intentional full-width space 「　」 to 「、」, half-width space, or deleted it
+        assertEquals(
+            "山田花子　自宅訪問。",
+            LocalTextPreprocessor.restoreIntentionalFullWidthSpaces(
+                preprocessedInput = "山田花子　自宅訪問",
+                formattedOutput = "山田花子、自宅訪問。"
+            )
+        )
+        assertEquals(
+            "山田花子　自宅訪問",
+            LocalTextPreprocessor.restoreIntentionalFullWidthSpaces(
+                preprocessedInput = "山田花子　自宅訪問",
+                formattedOutput = "山田花子 自宅訪問"
+            )
+        )
+        assertEquals(
+            "山田花子　自宅訪問",
+            LocalTextPreprocessor.restoreIntentionalFullWidthSpaces(
+                preprocessedInput = "山田花子　自宅訪問",
+                formattedOutput = "山田花子自宅訪問"
+            )
+        )
+        // Multiple chained full-width spaces
+        assertEquals(
+            "A　B　C",
+            LocalTextPreprocessor.restoreIntentionalFullWidthSpaces(
+                preprocessedInput = "A　B　C",
+                formattedOutput = "A、B、C"
+            )
+        )
+        // Already-preserved full-width space and normal commas without input 「　」 stay untouched
+        assertEquals(
+            "山田花子　自宅訪問。",
+            LocalTextPreprocessor.restoreIntentionalFullWidthSpaces(
+                preprocessedInput = "山田花子　自宅訪問",
+                formattedOutput = "山田花子　自宅訪問。"
+            )
+        )
+        assertEquals(
+            "明日の午後、自宅訪問します。",
+            LocalTextPreprocessor.restoreIntentionalFullWidthSpaces(
+                preprocessedInput = "明日の午後自宅訪問します",
+                formattedOutput = "明日の午後、自宅訪問します。"
+            )
+        )
+        // Prompt templates explicitly instruct Gemini to preserve 「　」
+        val stdPrompt = PromptTemplates.buildSystemInstruction(PromptMode.STANDARD, CollectedTextContext.EMPTY)
+        val lightPrompt = PromptTemplates.buildSystemInstruction(PromptMode.LIGHT, CollectedTextContext.EMPTY)
+        assertTrue(stdPrompt.contains("全角スペース"))
+        assertTrue(lightPrompt.contains("全角スペース"))
+    }
+
+    @Test
+    fun finalizeDispatchesTailInParallelWhenPrefixChunkStillInFlight() {
+        val dispatchedInputs = mutableListOf<String>()
+        val completers = mutableListOf<(String) -> Unit>()
+
+        val pipeline = SentencePrefetchPipeline(
+            context = CollectedTextContext.EMPTY,
+            enableFixedReplacements = false,
+            fixedReplacementRules = "",
+            maxConcurrentRequests = 2,
+            formatter = SentencePrefetchPipeline.ChunkFormatter { chunk, _, onComplete, _ ->
+                dispatchedInputs.add(chunk)
+                completers.add(onComplete)
+                FormatStreamHandle()
+            }
+        )
+
+        // Mid-speech pause dispatches chunk #0 (still in-flight when user stops shortly after!)
+        pipeline.onPartialTranscript("前半の長い文章です。", nowMs = 1_000L, forceFlushBoundary = true)
+        assertEquals(listOf("前半の長い文章です。"), dispatchedInputs)
+
+        // User stops while chunk #0 is still in-flight -> tail MUST dispatch immediately in parallel!
+        var planResult: SentencePrefetchPipeline.FinalizePlan? = null
+        pipeline.finalizeWithFinalTranscript(
+            finalRawText = "前半の長い文章です。よろしく",
+            prefetchTailInParallel = true
+        ) { plan ->
+            planResult = plan
+        }
+        assertEquals(listOf("前半の長い文章です。", "よろしく"), dispatchedInputs)
+        assertNull(planResult)
+
+        // Tail (#1) finishes BEFORE slower prefix (#0) -> must still wait for #0 to preserve order
+        completers[1]("よろしくお願いします。")
+        assertNull(planResult)
+
+        // Prefix (#0) finishes -> both chunks delivered in strict order with zero extra tail wait!
+        completers[0]("前半の長い文章です。")
+        assertEquals(
+            listOf("前半の長い文章です。", "よろしくお願いします。"),
+            planResult!!.prefetchedFormattedChunks
+        )
+        assertEquals("", planResult!!.remainingTailRaw)
+    }
+
+    @Test
+    fun preservesConversationalInterjectionsAndEmpatheticRepetitions() {
+        assertEquals(
+            "ああ、ああ、なるほど。",
+            LocalTextPreprocessor.stripObviousFillers("ああ、ああ、なるほど。")
+        )
+        assertEquals(
+            "あー、なるほど。",
+            LocalTextPreprocessor.stripObviousFillers("あー、なるほど。")
+        )
+        assertEquals(
+            "うん、うん、わかったよ。",
+            LocalTextPreprocessor.stripObviousFillers("うん、うん、わかったよ。")
+        )
+        assertEquals(
+            "えっ、本当？",
+            LocalTextPreprocessor.stripObviousFillers("えっ、本当？")
+        )
+        val stdPrompt = PromptTemplates.buildSystemInstruction(PromptMode.STANDARD, CollectedTextContext.EMPTY)
+        val lightPrompt = PromptTemplates.buildSystemInstruction(PromptMode.LIGHT, CollectedTextContext.EMPTY)
+        assertTrue(stdPrompt.contains("うん、うん"))
+        assertTrue(stdPrompt.contains("絶対に削除・省略しない"))
+        assertTrue(lightPrompt.contains("絶対に削除・省略しない"))
     }
 }
